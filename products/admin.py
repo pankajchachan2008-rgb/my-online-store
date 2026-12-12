@@ -1,61 +1,78 @@
-import pandas as pd
 import re
-from django.contrib import admin
-from django.http import HttpResponse, HttpResponseRedirect
+from decimal import Decimal, InvalidOperation
+from io import BytesIO
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+import pandas as pd
+from PIL import Image
+from xhtml2pdf import pisa
+
+from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin
 from django.contrib.auth.models import User
-from django.template.loader import get_template
-from xhtml2pdf import pisa
-from django.utils.html import format_html
-from django.urls import path
-from django.template.response import TemplateResponse
+from django.core.exceptions import PermissionDenied
+from django.core.files.base import ContentFile
 from django.db.models import Sum
-from django.db.models.functions import TruncMonth 
-from django.contrib import messages
+from django.db.models.functions import TruncMonth
+from django.http import HttpResponse, HttpResponseRedirect
+from django.template.loader import get_template
+from django.template.response import TemplateResponse
+from django.urls import path
+from django.utils.html import format_html
 from django.utils.text import slugify
 
-# Apne models import karein
-from .models import ServiceablePincode
-from .models import Expense, Supplier, SupplierLedger
-from .models import DeliveryBoy
-
 from .models import (
-    Category, Brand, Product, Coupon, Order, OrderItem,
-    CustomerProfile, Banner, ProductVariant, Review, StoreSetting, ProductImage,
+    Banner,
+    Brand,
+    Category,
+    Coupon,
+    CustomerProfile,
+    DeliveryBoy,
+    Expense,
+    Order,
+    OrderItem,
+    Product,
+    ProductImage,
+    ProductVariant,
+    Review,
+    ServiceablePincode,
+    StoreSetting,
+    SubCategory,
+    Supplier,
+    SupplierLedger,
 )
 
 # -----------------------------
 # 🌟 CUSTOM ERP DASHBOARD INTEGRATION
 # -----------------------------
-# Premium Admin Headers
 admin.site.site_header = "CGSMART ERP Dashboard"
 admin.site.site_title = "CGSMART Admin"
 admin.site.index_title = "Welcome to CGSMART Admin"
 
-# Default get_urls ko save karke usme apna naya dashboard URL jodna
-original_get_urls = admin.site.get_urls
-
-def custom_get_urls():
-    urls = original_get_urls()
-    custom_urls = [
-        path('dashboard/', admin.site.admin_view(dashboard_view), name="dashboard"),
-    ]
-    return custom_urls + urls
 
 def dashboard_view(request):
-    # Sales summary
-    sales_total = Order.objects.aggregate(total=Sum('total_amount'))['total'] or 0
-    order_count = Order.objects.count()
+    valid_orders = Order.objects.exclude(status__iexact='Cancelled')
 
-    # Top products (OrderItem se sum nikalna kyunki product_name CharField hai)
-    top_products = OrderItem.objects.values('product_name').annotate(sold=Sum('quantity')).order_by('-sold')[:5]
+    # Sales summary (excluding cancelled orders)
+    sales_total = valid_orders.aggregate(total=Sum('total_amount'))['total'] or 0
+    order_count = valid_orders.count()
 
-    # Coupon usage
-    coupon_usage = Coupon.objects.filter(is_active=True).count()
+    # Top 5 selling products
+    top_products = (
+        OrderItem.objects.exclude(order__status__iexact='Cancelled')
+        .values('product_name')
+        .annotate(sold=Sum('quantity'))
+        .order_by('-sold')[:5]
+    )
 
-    # 📈 Monthly sales trend (Chart Data)
+    # Actual coupon usage + active coupon count
+    coupon_usage = valid_orders.filter(applied_coupon__isnull=False).count()
+    active_coupons = Coupon.objects.filter(is_active=True).count()
+
+    # Monthly sales trend (Chart Data)
     monthly_sales = (
-        Order.objects.annotate(month=TruncMonth('created_at'))
+        valid_orders.annotate(month=TruncMonth('created_at'))
         .values('month')
         .annotate(total=Sum('total_amount'))
         .order_by('month')
@@ -67,12 +84,55 @@ def dashboard_view(request):
         order_count=order_count,
         top_products=top_products,
         coupon_usage=coupon_usage,
-        monthly_sales=list(monthly_sales), 
+        active_coupons=active_coupons,
+        monthly_sales=list(monthly_sales),
     )
     return TemplateResponse(request, "admin/dashboard.html", context)
 
-# Naye URLs ko default admin par set karna
-admin.site.get_urls = custom_get_urls
+
+# Guard against duplicate patching on reload
+if not getattr(admin.site, '_cgsmart_urls_patched', False):
+    original_get_urls = admin.site.get_urls
+
+    def custom_get_urls():
+        urls = original_get_urls()
+        custom_urls = [
+            path('dashboard/', admin.site.admin_view(dashboard_view), name="dashboard"),
+        ]
+        return custom_urls + urls
+
+    admin.site.get_urls = custom_get_urls
+    admin.site._cgsmart_urls_patched = True
+
+
+# -----------------------------
+# Helper: Safe Remote Image Download for Cloudinary ImageField
+# -----------------------------
+MAX_IMPORT_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB cap
+
+
+def download_image_from_url(url, name_hint="product"):
+    """
+    Downloads an image from an http/https URL, validates it with Pillow,
+    and returns an uncommitted ContentFile so Product.save() automatically
+    runs compress_and_square_image() and uploads it to Cloudinary.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return None
+
+    req = Request(url, headers={'User-Agent': 'Mozilla/5.0 (CGSMART-ERP-Importer)'})
+    with urlopen(req, timeout=10) as resp:
+        data = resp.read(MAX_IMPORT_IMAGE_BYTES + 1)
+        if len(data) > MAX_IMPORT_IMAGE_BYTES:
+            raise ValueError("Image exceeds 5 MB limit")
+
+    # Verify the downloaded bytes are a valid image
+    with Image.open(BytesIO(data)) as img:
+        img.verify()
+
+    safe_name = slugify(name_hint)[:50] or "product"
+    return ContentFile(data, name=f"{safe_name}.jpg")
 
 
 # -----------------------------
@@ -80,15 +140,26 @@ admin.site.get_urls = custom_get_urls
 # -----------------------------
 @admin.register(Category)
 class CategoryAdmin(admin.ModelAdmin):
-    list_display = ('name',) 
+    list_display = ('name',)
     search_fields = ('name',)
     ordering = ('name',)
 
+
+@admin.register(SubCategory)
+class SubCategoryAdmin(admin.ModelAdmin):
+    list_display = ('name', 'category')
+    list_filter = ('category',)
+    search_fields = ('name', 'category__name')
+    list_select_related = ('category',)
+    ordering = ('category__name', 'name')
+
+
 @admin.register(Brand)
 class BrandAdmin(admin.ModelAdmin):
-    list_display = ('name',) 
+    list_display = ('name',)
     search_fields = ('name',)
     ordering = ('name',)
+
 
 admin.site.register(CustomerProfile)
 admin.site.register(Banner)
@@ -98,7 +169,7 @@ admin.site.register(SupplierLedger)
 
 
 # -----------------------------
-# 🛵 Delivery Boy Admin (Premium)
+# 🛵 Delivery Boy Admin
 # -----------------------------
 @admin.register(DeliveryBoy)
 class DeliveryBoyAdmin(admin.ModelAdmin):
@@ -116,10 +187,10 @@ class ProductVariantInline(admin.TabularInline):
     extra = 1
     show_change_link = True
 
-# 🌟 NAYA: Multiple Photos upload karne ke liye inline block
+
 class ProductImageInline(admin.TabularInline):
     model = ProductImage
-    extra = 3 # Ek baar mein 3 extra photo upload karne ki jagah dega
+    extra = 3
     show_change_link = True
 
 
@@ -130,16 +201,13 @@ class ProductImageInline(admin.TabularInline):
 class ProductAdmin(admin.ModelAdmin):
     list_display = (
         'sku', 'product_image', 'name',
-        'category', 'brand', 'price', 'last_moment_discount'
+        'category', 'brand', 'price', 'stock', 'last_moment_discount'
     )
-    search_fields = ('name', 'sku', 'category__name', 'brand__name')
-    list_filter = ('category', 'brand')
-    list_select_related = ('category', 'brand')
-    
-    list_editable = ('category', 'brand', 'price', 'last_moment_discount') 
-    
-    readonly_fields = ('sku',)
-    # 🌟 YAHAN ProductImageInline ko add kar diya gaya hai
+    search_fields = ('name', 'sku', 'hsn_code', 'category__name', 'brand__name')
+    list_filter = ('category', 'sub_category', 'brand')
+    list_select_related = ('category', 'sub_category', 'brand')
+    list_editable = ('category', 'brand', 'price', 'stock', 'last_moment_discount')
+    readonly_fields = ('sku', 'last_updated_by', 'updated_at')
     inlines = [ProductVariantInline, ProductImageInline]
     list_per_page = 20
 
@@ -153,68 +221,180 @@ class ProductAdmin(admin.ModelAdmin):
         return "No Image"
     product_image.short_description = 'Image'
 
-    # Admin mein Excel Import ka Custom URL jorna
+    def save_model(self, request, obj, form, change):
+        obj.last_updated_by = request.user
+        super().save_model(request, obj, form, change)
+
     def get_urls(self):
         urls = super().get_urls()
         custom_urls = [
-            path('bulk-excel-import/', self.admin_site.admin_view(self.excel_import_view), name='product_bulk_excel_import'),
+            path(
+                'bulk-excel-import/',
+                self.admin_site.admin_view(self.excel_import_view),
+                name='product_bulk_excel_import',
+            ),
         ]
         return custom_urls + urls
 
-    # Excel processing view jo spellings theek karega aur auto-create karega
     def excel_import_view(self, request):
-        if request.method == 'POST' and request.FILES.get('excel_file'):
-            excel_file = request.FILES['excel_file']
-            try:
-                if excel_file.name.endswith('.csv'):
-                    df = pd.read_csv(excel_file)
-                else:
-                    df = pd.read_excel(excel_file)
+        if not (self.has_add_permission(request) or self.has_change_permission(request)):
+            raise PermissionDenied
 
-                success_count = 0
-                error_count = 0
+        if request.method == 'POST':
+            excel_file = request.FILES.get('excel_file')
+            if not excel_file:
+                messages.error(request, "Please select a CSV or Excel file to upload.")
+                return HttpResponseRedirect(request.path)
+
+            filename = excel_file.name.lower()
+            try:
+                if filename.endswith('.csv'):
+                    df = pd.read_csv(excel_file)
+                elif filename.endswith(('.xlsx', '.xls')):
+                    df = pd.read_excel(excel_file)
+                else:
+                    messages.error(request, "Unsupported file format. Please upload .csv, .xlsx, or .xls.")
+                    return HttpResponseRedirect(request.path)
+
+                # Normalize headers (strip spaces + lowercase)
+                df.columns = [str(col).strip().lower() for col in df.columns]
+
+                if 'name' not in df.columns:
+                    messages.error(request, "Missing required 'name' column in the uploaded file.")
+                    return HttpResponseRedirect(request.path)
+
+                def clean_text(val, default=''):
+                    if pd.isna(val):
+                        return default
+                    text = re.sub(r'\s+', ' ', str(val)).strip()
+                    return text if text else default
+
+                def clean_decimal(val, default=Decimal('0.00')):
+                    if pd.isna(val):
+                        return default
+                    raw = str(val).strip().replace(',', '').replace('₹', '')
+                    if not raw:
+                        return default
+                    try:
+                        return Decimal(raw).quantize(Decimal('0.01'))
+                    except InvalidOperation:
+                        raise ValueError(f"Invalid numeric value: '{val}'")
+
+                def clean_int(val, default=0):
+                    if pd.isna(val) or str(val).strip() == '':
+                        return default
+                    return int(float(str(val).strip().replace(',', '')))
+
+                brand_cache = {}
+                category_cache = {}
+                subcategory_cache = {}
+                created_count = 0
+                updated_count = 0
+                row_errors = []
 
                 for index, row in df.iterrows():
                     try:
-                        raw_name = str(row.get('name', ''))
-                        if not raw_name or raw_name == 'nan':
+                        clean_name = clean_text(row.get('name')).title()
+                        if not clean_name:
                             continue
-                        
-                        # 1. Text Cleaning & Auto Spelling Fix (Title Case & Spacing)
-                        clean_name = re.sub(r'\s+', ' ', raw_name).strip().title()
-                        brand_name = re.sub(r'\s+', ' ', str(row.get('brand', 'General'))).strip().title()
-                        category_name = re.sub(r'\s+', ' ', str(row.get('category', 'Essentials'))).strip().title()
 
-                        # 2. Auto-Create or Fetch Brand & Category (Groups)
-                        brand_obj, _ = Brand.objects.get_or_create(name=brand_name)
-                        category_obj, _ = Category.objects.get_or_create(name=category_name)
+                        sku_val = clean_text(row.get('sku')) or None
+                        brand_name = clean_text(row.get('brand'), 'General').title()
+                        category_name = clean_text(row.get('category'), 'Essentials').title()
+                        subcat_name = clean_text(
+                            row.get('sub_category', row.get('subcategory'))
+                        ).title()
 
-                        # 3. Parsing numbers safely
-                        price = float(row.get('price', 0))
-                        mrp = float(row.get('mrp', price))
-                        stock = int(row.get('stock', 10))
-                        image_url = str(row.get('image_url', ''))
+                        # Cached Brand / Category / SubCategory lookup or creation
+                        if brand_name not in brand_cache:
+                            brand_cache[brand_name], _ = Brand.objects.get_or_create(name=brand_name)
+                        if category_name not in category_cache:
+                            category_cache[category_name], _ = Category.objects.get_or_create(name=category_name)
 
-                        # 4. Prevent Duplicates using Slug / SKU update or create
-                        product_slug = slugify(clean_name)
+                        category_obj = category_cache[category_name]
+                        subcat_obj = None
+                        if subcat_name:
+                            sub_key = (category_obj.id, subcat_name)
+                            if sub_key not in subcategory_cache:
+                                subcategory_cache[sub_key], _ = SubCategory.objects.get_or_create(
+                                    category=category_obj,
+                                    name=subcat_name,
+                                )
+                            subcat_obj = subcategory_cache[sub_key]
 
-                        Product.objects.update_or_create(
-                            slug=product_slug,
-                            defaults={
-                                'name': clean_name,
-                                'brand': brand_obj,
-                                'category': category_obj,
-                                'price': price,
-                                'mrp': mrp,
-                                'stock': stock,
-                                'image': image_url if image_url != 'nan' else '',
-                            }
+                        price = clean_decimal(row.get('price'), Decimal('0.00'))
+                        mrp = clean_decimal(row.get('mrp'), price)
+                        stock = clean_int(row.get('stock'), 10)
+                        last_moment_discount = clean_decimal(
+                            row.get('last_moment_discount'), Decimal('0.00')
                         )
-                        success_count += 1
-                    except Exception as row_err:
-                        error_count += 1
 
-                messages.success(request, f"✨ Successfully imported/updated {success_count} products! (Errors: {error_count})")
+                        # Match existing product by SKU first, otherwise by exact name (case-insensitive)
+                        product = None
+                        if sku_val:
+                            product = Product.objects.filter(sku__iexact=sku_val).first()
+                        if product is None:
+                            product = Product.objects.filter(name__iexact=clean_name).first()
+
+                        is_new = product is None
+                        if is_new:
+                            product = Product()
+
+                        product.name = clean_name
+                        if sku_val:
+                            product.sku = sku_val
+                        product.brand = brand_cache[brand_name]
+                        product.category = category_obj
+                        if subcat_obj is not None:
+                            product.sub_category = subcat_obj
+                        product.price = price
+                        product.mrp = mrp
+                        product.stock = stock
+                        product.last_moment_discount = last_moment_discount
+                        product.last_updated_by = request.user
+
+                        # Optional text fields (only overwrite if provided in the sheet)
+                        hsn_val = clean_text(row.get('hsn_code'))
+                        if hsn_val:
+                            product.hsn_code = hsn_val
+
+                        desc_val = clean_text(row.get('description'))
+                        if desc_val:
+                            product.description = desc_val
+
+                        color_val = clean_text(row.get('color'))
+                        if color_val:
+                            product.color = color_val
+
+                        size_val = clean_text(row.get('size'))
+                        if size_val:
+                            product.size = size_val
+
+                        # Optional remote image download -> auto-compressed & uploaded to Cloudinary via Product.save()
+                        image_url = clean_text(row.get('image_url'))
+                        if image_url and image_url.lower().startswith(('http://', 'https://')):
+                            img_file = download_image_from_url(image_url, name_hint=clean_name)
+                            if img_file:
+                                product.image = img_file
+
+                        product.save()
+                        if is_new:
+                            created_count += 1
+                        else:
+                            updated_count += 1
+
+                    except Exception as row_err:
+                        row_errors.append(f"Row {index + 2}: {row_err}")
+
+                messages.success(
+                    request,
+                    f"✨ Import complete! Created: {created_count}, Updated: {updated_count}, Errors: {len(row_errors)}"
+                )
+                if row_errors:
+                    messages.warning(
+                        request,
+                        "First errors: " + " | ".join(row_errors[:5])
+                    )
                 return HttpResponseRedirect("../")
 
             except Exception as e:
@@ -256,14 +436,15 @@ class CouponAdmin(admin.ModelAdmin):
 @admin.action(description="Print Shipping Labels (4x6 Thermal Format)")
 def print_shipping_labels(modeladmin, request, queryset):
     template_path = 'admin/products/shipping_label.html'
-    context = {'orders': queryset}
+    orders = queryset.select_related('delivery_boy').prefetch_related('items')
+    context = {'orders': orders}
     response = HttpResponse(content_type='application/pdf')
     response['Content-Disposition'] = 'inline; filename="shipping_labels.pdf"'
     template = get_template(template_path)
     html = template.render(context)
     pisa_status = pisa.CreatePDF(html, dest=response)
     if pisa_status.err:
-        return HttpResponse('Error generating label')
+        return HttpResponse('Error generating label', status=500)
     return response
 
 
@@ -281,9 +462,13 @@ class OrderItemInline(admin.TabularInline):
 # -----------------------------
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
-    list_display = ('id', 'customer_name', 'mobile_number', 'total_amount', 'status', 'delivery_boy', 'created_at')
-    list_filter = ('status', 'delivery_boy', 'created_at')
-    search_fields = ('customer_name', 'mobile_number', 'id')
+    list_display = (
+        'order_id', 'customer_name', 'mobile_number',
+        'total_amount', 'payment_status', 'status', 'delivery_boy', 'created_at'
+    )
+    list_filter = ('status', 'payment_status', 'delivery_boy', 'created_at')
+    search_fields = ('order_id', 'customer_name', 'mobile_number', '=id')
+    list_select_related = ('delivery_boy', 'applied_coupon')
     inlines = [OrderItemInline]
     actions = [print_shipping_labels]
     list_editable = ('status', 'delivery_boy')
@@ -296,8 +481,10 @@ class ProfileInline(admin.StackedInline):
     model = CustomerProfile
     can_delete = False
 
+
 class CustomUserAdmin(UserAdmin):
-    inlines = (ProfileInline, )
+    inlines = (ProfileInline,)
+
 
 admin.site.unregister(User)
 admin.site.register(User, CustomUserAdmin)
@@ -308,9 +495,16 @@ admin.site.register(User, CustomUserAdmin)
 # -----------------------------
 @admin.register(Review)
 class ReviewAdmin(admin.ModelAdmin):
-    list_display = ('product', 'user', 'rating', 'comment', 'created_at')
+    list_display = ('product', 'user', 'rating', 'short_comment', 'created_at')
     list_filter = ('rating', 'created_at')
     search_fields = ('product__name', 'user__username', 'comment')
+    list_select_related = ('product', 'user')
+
+    def short_comment(self, obj):
+        if obj.comment and len(obj.comment) > 60:
+            return f"{obj.comment[:60]}..."
+        return obj.comment or "-"
+    short_comment.short_description = 'Comment'
 
 
 # -----------------------------

@@ -454,7 +454,7 @@ class Supplier(models.Model):
 
     def __str__(self):
         if self.company_name:
-            return f"{self.name} ({self.company_name})"
+            return f"{self.supplier.name} - {self.get_transaction_type_display()} - ₹{self.amount}"
         return self.name
 
 
