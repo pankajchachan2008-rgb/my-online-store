@@ -1,13 +1,17 @@
 {% extends 'base.html' %}
 {% load static %}
 
+{% block title %}Order Confirmed #{{ order.id }} | CGS MART Nohar{% endblock %}
+
 {% block content %}
-<div class="min-h-[80vh] flex items-center justify-center p-4">
+<div class="min-h-[80vh] flex items-center justify-center p-4"
+     x-data
+     x-init="window.dispatchEvent(new CustomEvent('cart-updated', { detail: { items: 0, total: 0 } }))">
     <div class="bg-white border border-gray-200 rounded-[1.5rem] shadow-[0_10px_40px_rgba(0,0,0,0.08)] p-10 max-w-[600px] w-full text-center">
         <div class="text-[5rem] mb-6">🎉</div>
         <h1 class="font-extrabold text-4xl text-[#002D62] mb-3">Order Placed!</h1>
         <p class="text-gray-500 text-lg mb-8">Thank you, <strong class="text-gray-900">{{ order.customer_name }}</strong>. Aapka order confirm ho gaya hai.</p>
-        
+
         <div class="bg-slate-50 border border-slate-200 rounded-xl p-5 text-left max-w-[400px] mx-auto mb-8">
             <div class="flex justify-between items-center mb-3">
                 <span class="text-gray-500 font-medium">Order ID:</span>
@@ -20,8 +24,8 @@
             </div>
             {% endif %}
             <div class="flex justify-between items-center">
-                <span class="text-gray-500 font-medium">Total Amount:</span>
-                <span class="font-extrabold text-green-600 text-lg">₹{{ order.total_amount }}</span>
+                <span class="text-gray-500 font-medium">Total Payable:</span>
+                <span class="font-extrabold text-green-600 text-lg">₹{{ order.total_amount|floatformat:2 }}</span>
             </div>
         </div>
 
@@ -35,7 +39,7 @@
         {% endif %}
 
         <p class="text-gray-400 text-sm mb-8">Hum jald hi aapke diye gaye number par delivery ke liye contact karenge.</p>
-        
+
         <div class="flex flex-col sm:flex-row gap-4 justify-center">
             <a href="{% url 'home' %}" class="border-2 border-[#002D62] text-[#002D62] hover:bg-[#002D62] hover:text-white font-bold px-8 py-3 rounded-xl transition duration-300">Back to Shop</a>
             <a href="{% url 'download_invoice' order.id %}" target="_blank" rel="noopener noreferrer" class="bg-[#002D62] hover:bg-blue-800 text-white font-bold px-8 py-3 rounded-xl shadow-md transition duration-300">

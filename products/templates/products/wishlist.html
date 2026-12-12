@@ -1,9 +1,11 @@
 {% extends 'base.html' %}
 {% load static %}
 
+{% block title %}My Wishlist | CGS MART Nohar{% endblock %}
+
 {% block content %}
 <div class="max-w-[1400px] mx-auto px-4 py-12 font-['Inter']">
-    
+
     <!-- Animated Header -->
     <div class="text-center mb-12">
         <h2 class="font-['Jost'] text-3xl font-extrabold text-gray-900">❤️ My Wishlist</h2>
@@ -12,41 +14,83 @@
 
     <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 md:gap-6">
         {% for item in wishlist %}
+        {% with variants=item.product.variants.all %}
         <!-- Wishlist Smart Card -->
-        <div class="relative flex flex-col bg-white/40 backdrop-blur-2xl border border-white/70 rounded-2xl p-4 shadow-[0_10px_30px_rgba(0,0,0,0.04)] hover:bg-white/75 hover:border-[#D4AF37]/50 hover:shadow-[0_25px_50px_rgba(0,0,0,0.12),0_0_25px_rgba(212,175,55,0.18)] hover:-translate-y-2 transition-all duration-400">
-            
+        <div class="relative flex flex-col bg-white/40 backdrop-blur-2xl border border-white/70 rounded-2xl p-4 shadow-[0_10px_30px_rgba(0,0,0,0.04)] hover:bg-white/75 hover:border-[#D4AF37]/50 hover:shadow-[0_25px_50px_rgba(0,0,0,0.12),0_0_25px_rgba(212,175,55,0.18)] hover:-translate-y-2 transition-all duration-400"
+             x-data="{
+                 variantsData: [
+                     {% for v in variants %}{ id: '{{ v.id }}', price: '{{ v.price }}', stock: {{ v.stock|default:0 }} }{% if not forloop.last %},{% endif %}{% endfor %}
+                 ],
+                 hasVariants: {{ variants|length|yesno:'true,false' }},
+                 basePrice: '{{ item.product.price }}',
+                 baseStock: {{ item.product.stock|default:0 }},
+                 selectedVariantId: '',
+                 displayPrice: '{{ item.product.price }}',
+                 outOfStock: false,
+                 init() {
+                     if (this.hasVariants) {
+                         const avail = this.variantsData.find(v => v.stock > 0);
+                         if (avail) {
+                             this.selectedVariantId = avail.id;
+                             this.displayPrice = avail.price;
+                             this.outOfStock = false;
+                         } else {
+                             this.displayPrice = this.variantsData.length ? this.variantsData[0].price : this.basePrice;
+                             this.outOfStock = true;
+                         }
+                     } else {
+                         this.outOfStock = this.baseStock <= 0;
+                     }
+                 }
+             }">
+
+            <span x-show="outOfStock" x-cloak class="absolute top-3 left-3 bg-gray-700 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm z-10">Out of Stock</span>
+
             <a href="{% url 'product_detail' item.product.id %}" class="block h-[160px] mb-4 overflow-hidden relative group">
                 {% if item.product.image %}
-                    <img src="{{ item.product.image.url }}" alt="{{ item.product.name }}" class="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition duration-500">
+                    <img src="{{ item.product.image.url }}" alt="{{ item.product.name }}" class="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition duration-500" loading="lazy">
                 {% else %}
-                    <div class="w-full h-full bg-gray-100 flex items-center justify-center text-gray-400 rounded-xl">No Image</div>
+                    <div class="w-full h-full bg-gray-100 flex items-center justify-center text-gray-400 rounded-xl text-xs">No Image</div>
                 {% endif %}
             </a>
 
             <div class="flex-grow flex flex-col text-center">
-                <h5 class="text-sm text-gray-900 font-bold leading-snug line-clamp-2 mb-2">{{ item.product.name }}</h5>
-                <p class="font-extrabold text-lg text-green-600 mb-4">
-                    ₹{% if item.product.variants.exists %}{{ item.product.variants.first.price }}{% else %}{{ item.product.price }}{% endif %}
+                <a href="{% url 'product_detail' item.product.id %}" class="hover:text-blue-700 transition">
+                    <h5 class="text-sm text-gray-900 font-bold leading-snug line-clamp-2 mb-2">{{ item.product.name }}</h5>
+                </a>
+                <p class="font-extrabold text-lg text-green-600 mb-4" x-text="'₹' + displayPrice">
+                    ₹{{ item.product.price }}
                 </p>
-                
+
                 <div class="mt-auto space-y-2">
                     <!-- Add to Cart Form -->
-                    <form method="POST" action="{% url 'add_to_cart' item.product.id %}" class="m-0">
-                        {% csrf_token %}
-                        {% if item.product.variants.exists %}
-                            <input type="hidden" name="variant_id" value="{{ item.product.variants.first.id }}">
-                        {% endif %}
-                        <button type="submit" class="w-full bg-gradient-to-br from-[#0c0d12] to-[#1f2430] text-white font-bold uppercase tracking-wide py-2.5 rounded-xl text-xs hover:-translate-y-0.5 shadow-md transition border border-[#D4AF37]/30">Add to Cart</button>
-                    </form>
-                    
+                    <template x-if="!outOfStock">
+                        <form method="POST" action="{% url 'add_to_cart' item.product.id %}" class="m-0">
+                            {% csrf_token %}
+                            <template x-if="hasVariants"><input type="hidden" name="variant_id" :value="selectedVariantId"></template>
+                            <button type="submit" class="w-full bg-gradient-to-br from-[#0c0d12] to-[#1f2430] text-white font-bold uppercase tracking-wide py-2.5 rounded-xl text-xs hover:-translate-y-0.5 shadow-md transition border border-[#D4AF37]/30">
+                                🛒 Add to Cart
+                            </button>
+                        </form>
+                    </template>
+
+                    <template x-if="outOfStock">
+                        <button type="button" disabled class="w-full bg-gray-200 text-gray-500 font-bold uppercase tracking-wide py-2.5 rounded-xl text-xs cursor-not-allowed">
+                            Out of Stock
+                        </button>
+                    </template>
+
                     <!-- Remove Form -->
                     <form method="POST" action="{% url 'remove_from_wishlist' item.product.id %}" class="m-0">
                         {% csrf_token %}
-                        <button type="submit" class="w-full bg-transparent border border-red-200 text-red-500 font-bold uppercase tracking-wide py-2 rounded-xl text-xs hover:bg-red-50 transition">Remove</button>
+                        <button type="submit" class="w-full bg-transparent border border-red-200 text-red-500 font-bold uppercase tracking-wide py-2 rounded-xl text-xs hover:bg-red-50 transition">
+                            Remove
+                        </button>
                     </form>
                 </div>
             </div>
         </div>
+        {% endwith %}
         {% empty %}
         <!-- Empty State -->
         <div class="col-span-full text-center py-20">

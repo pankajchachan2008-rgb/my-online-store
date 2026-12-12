@@ -1,10 +1,12 @@
 {% extends 'base.html' %}
 {% load static %}
 
+{% block title %}My Profile | CGS MART Nohar{% endblock %}
+
 {% block content %}
 <div class="max-w-[1200px] mx-auto px-4 py-8 font-['Inter']" x-data="{ activeTab: window.location.hash ? window.location.hash.substring(1) : 'profile' }">
     <div class="flex flex-col lg:flex-row gap-6">
-        
+
         <!-- SIDEBAR -->
         <div class="w-full lg:w-1/4 space-y-6">
             <!-- Profile Card -->
@@ -22,7 +24,7 @@
                         <strong class="text-lg text-gray-900">{{ user.first_name|default:user.username }} {{ user.last_name }}</strong>
                     </div>
                 </div>
-                
+
                 <div class="mt-4">
                     <div class="flex justify-between text-xs text-gray-500 font-bold uppercase tracking-wider mb-2">
                         <span>Profile Completion</span>
@@ -33,20 +35,20 @@
                     </div>
                 </div>
             </div>
-            
+
             <!-- Navigation Menu -->
             <div class="bg-white/80 backdrop-blur-xl border border-white/90 rounded-2xl shadow-[0_10px_30px_rgba(0,0,0,0.05)] overflow-hidden flex flex-col">
-                <button @click="activeTab = 'profile'; window.location.hash = 'profile'" :class="activeTab === 'profile' ? 'bg-blue-50 text-[#0c0d12] border-l-4 border-[#0c0d12] font-bold' : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900 border-l-4 border-transparent'" class="px-6 py-4 text-left text-sm uppercase tracking-wider transition duration-200">
+                <button type="button" @click="activeTab = 'profile'; window.location.hash = 'profile'" :class="activeTab === 'profile' ? 'bg-blue-50 text-[#0c0d12] border-l-4 border-[#0c0d12] font-bold' : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900 border-l-4 border-transparent'" class="px-6 py-4 text-left text-sm uppercase tracking-wider transition duration-200">
                     👤 Profile Information
                 </button>
-                <button @click="activeTab = 'orders'; window.location.hash = 'orders'" :class="activeTab === 'orders' ? 'bg-blue-50 text-[#0c0d12] border-l-4 border-[#0c0d12] font-bold' : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900 border-l-4 border-transparent'" class="px-6 py-4 text-left text-sm uppercase tracking-wider transition duration-200 border-t border-gray-100">
+                <button type="button" @click="activeTab = 'orders'; window.location.hash = 'orders'" :class="activeTab === 'orders' ? 'bg-blue-50 text-[#0c0d12] border-l-4 border-[#0c0d12] font-bold' : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900 border-l-4 border-transparent'" class="px-6 py-4 text-left text-sm uppercase tracking-wider transition duration-200 border-t border-gray-100">
                     📦 My Orders
                 </button>
-                <button @click="activeTab = 'addresses'; window.location.hash = 'addresses'" :class="activeTab === 'addresses' ? 'bg-blue-50 text-[#0c0d12] border-l-4 border-[#0c0d12] font-bold' : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900 border-l-4 border-transparent'" class="px-6 py-4 text-left text-sm uppercase tracking-wider transition duration-200 border-t border-gray-100">
+                <button type="button" @click="activeTab = 'addresses'; window.location.hash = 'addresses'" :class="activeTab === 'addresses' ? 'bg-blue-50 text-[#0c0d12] border-l-4 border-[#0c0d12] font-bold' : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900 border-l-4 border-transparent'" class="px-6 py-4 text-left text-sm uppercase tracking-wider transition duration-200 border-t border-gray-100">
                     📍 Manage Addresses
                 </button>
-                <a href="{% url 'forgot_password' %}" class="px-6 py-4 text-left text-sm text-gray-500 hover:bg-gray-50 hover:text-gray-900 uppercase tracking-wider transition duration-200 border-t border-gray-100">
-                    🔐 Reset / Change Password
+                <a href="{% url 'password_change' %}" class="px-6 py-4 text-left text-sm text-gray-500 hover:bg-gray-50 hover:text-gray-900 uppercase tracking-wider transition duration-200 border-t border-gray-100">
+                    🔐 Change Password
                 </a>
                 <a href="{% url 'logout' %}" class="px-6 py-4 text-left text-sm text-red-500 hover:bg-red-50 hover:text-red-700 font-bold uppercase tracking-wider transition duration-200 border-t border-gray-100">
                     🚪 Logout
@@ -57,25 +59,25 @@
         <!-- MAIN CONTENT AREA -->
         <div class="w-full lg:w-3/4">
             <div class="bg-white/80 backdrop-blur-xl border border-white/90 rounded-2xl shadow-[0_10px_30px_rgba(0,0,0,0.05)] p-6 md:p-8 min-h-[500px]">
-                
+
                 <!-- 👤 PROFILE TAB -->
                 <div x-show="activeTab === 'profile'" x-transition.opacity.duration.400ms>
-                    
+
                     <!-- Wallet Alert -->
                     <div class="bg-blue-50/80 border border-blue-100 rounded-xl p-5 mb-6 flex justify-between items-center shadow-sm">
                         <div>
                             <h6 class="font-bold text-gray-900 mb-1">🛍️ My Store Wallet Balance</h6>
                             <p class="text-xs text-gray-500 font-medium">Use this balance for instant checkouts</p>
                         </div>
-                        <h4 class="text-2xl font-extrabold text-[#0c0d12]">₹{{ profile.wallet_balance }}</h4>
+                        <h4 class="text-2xl font-extrabold text-[#0c0d12]">₹{{ profile.wallet_balance|floatformat:2 }}</h4>
                     </div>
 
                     <!-- Wallet Passbook (Alpine Collapse) -->
                     <div class="mb-10" x-data="{ openPassbook: false }">
-                        <button @click="openPassbook = !openPassbook" class="text-sm font-bold text-[#0c0d12] bg-white border border-gray-300 px-4 py-2 rounded-lg hover:bg-gray-50 transition shadow-sm mb-3">
+                        <button type="button" @click="openPassbook = !openPassbook" class="text-sm font-bold text-[#0c0d12] bg-white border border-gray-300 px-4 py-2 rounded-lg hover:bg-gray-50 transition shadow-sm mb-3">
                             📖 View Wallet Passbook
                         </button>
-                        <div x-show="openPassbook" x-collapse class="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
+                        <div x-show="openPassbook" x-cloak x-collapse class="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
                             <div class="bg-gray-50 px-4 py-3 border-b border-gray-200">
                                 <h6 class="font-bold text-xs text-gray-500 uppercase tracking-wider m-0">Recent Transactions</h6>
                             </div>
@@ -88,9 +90,9 @@
                                         </div>
                                         <div>
                                             {% if txn.transaction_type == 'CREDIT' %}
-                                                <span class="font-bold text-green-600">+ ₹{{ txn.amount }}</span>
+                                                <span class="font-bold text-green-600">+ ₹{{ txn.amount|floatformat:2 }}</span>
                                             {% else %}
-                                                <span class="font-bold text-red-500">- ₹{{ txn.amount }}</span>
+                                                <span class="font-bold text-red-500">- ₹{{ txn.amount|floatformat:2 }}</span>
                                             {% endif %}
                                         </div>
                                     </div>
@@ -102,7 +104,7 @@
                     </div>
 
                     <h5 class="font-bold text-xl text-gray-900 mb-6 border-b border-gray-100 pb-3 font-['Jost']">Profile Information</h5>
-                    
+
                     <form method="POST" action="{% url 'profile' %}" enctype="multipart/form-data" class="space-y-5">
                         {% csrf_token %}
                         <input type="hidden" name="action" value="update_profile">
@@ -121,10 +123,10 @@
                             </div>
                             <div>
                                 <label class="block text-xs font-bold text-gray-500 uppercase tracking-wide mb-2">Mobile Number</label>
-                                <input type="text" name="mobile_number" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-3 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none transition" value="{{ profile.mobile_number|default:'' }}">
+                                <input type="tel" name="mobile_number" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-3 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none transition" value="{{ profile.mobile_number|default:'' }}" placeholder="10-digit mobile number">
                             </div>
                         </div>
-                        
+
                         <div>
                             <label class="block text-xs font-bold text-gray-500 uppercase tracking-wide mb-2">Update Profile Photo</label>
                             <input type="file" name="profile_photo" class="block w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-[#0c0d12] file:text-[#D4AF37] hover:file:bg-gray-800 border border-gray-300 rounded-xl p-2 bg-white outline-none cursor-pointer transition" accept="image/*">
@@ -139,7 +141,7 @@
                 <!-- 📦 ORDERS TAB -->
                 <div x-show="activeTab === 'orders'" x-cloak x-transition.opacity.duration.400ms>
                     <h5 class="font-bold text-xl text-gray-900 mb-6 border-b border-gray-100 pb-3 font-['Jost']">My Orders</h5>
-                    
+
                     {% for order in orders %}
                     <div class="bg-white border border-gray-200 rounded-2xl overflow-hidden mb-6 shadow-sm hover:shadow-md transition duration-300">
                         <!-- Order Header -->
@@ -150,7 +152,7 @@
                             </div>
                             <div>
                                 <span class="text-xs text-gray-400 font-bold uppercase tracking-wider">TOTAL</span><br>
-                                <strong class="text-gray-900 text-sm">₹{{ order.total_amount }}</strong>
+                                <strong class="text-gray-900 text-sm">₹{{ order.total_amount|floatformat:2 }}</strong>
                             </div>
                             {% if order.delivery_otp and order.status != 'Completed' and order.status != 'Cancelled' %}
                             <div>
@@ -163,36 +165,30 @@
                                 <strong class="text-[#0c0d12] text-sm">#{{ order.id }} {% if order.order_id %}({{ order.order_id }}){% endif %}</strong>
                             </div>
                         </div>
-                        
+
                         <div class="p-6">
                             <!-- 🌟 LIVE TRACKING TIMELINE -->
                             <div class="py-6 mb-4 relative">
-                                <!-- Background Line -->
                                 <div class="absolute top-1/2 left-[10%] right-[10%] h-1 bg-gray-200 -translate-y-1/2 rounded-full z-0"></div>
-                                
+
                                 {% if order.status != 'Cancelled' %}
-                                    <!-- Progress Line -->
-                                    <div class="absolute top-1/2 left-[10%] h-1 bg-green-500 -translate-y-1/2 rounded-full z-10 transition-all duration-500" 
+                                    <div class="absolute top-1/2 left-[10%] h-1 bg-green-500 -translate-y-1/2 rounded-full z-10 transition-all duration-500"
                                         style="width: {% if order.status == 'Pending' %}0%{% elif order.status == 'Processing' %}27%{% elif order.status == 'Out for Delivery' or order.status == 'Dispatched' %}54%{% elif order.status == 'Completed' %}80%{% endif %};">
                                     </div>
-                                    
+
                                     <div class="relative z-20 flex justify-between">
-                                        <!-- Step 1 -->
                                         <div class="text-center w-1/4">
                                             <div class="w-8 h-8 mx-auto bg-green-500 text-white rounded-full flex items-center justify-center text-sm font-bold ring-4 ring-green-100 mb-2">✓</div>
                                             <div class="text-xs font-bold text-gray-900">Placed</div>
                                         </div>
-                                        <!-- Step 2 -->
                                         <div class="text-center w-1/4">
                                             <div class="w-8 h-8 mx-auto {% if order.status in 'Processing,Out for Delivery,Dispatched,Completed' %}bg-green-500 text-white ring-green-100{% else %}bg-gray-200 text-gray-400 ring-white{% endif %} rounded-full flex items-center justify-center text-sm font-bold ring-4 mb-2 transition-colors">📦</div>
                                             <div class="text-xs font-bold {% if order.status in 'Processing,Out for Delivery,Dispatched,Completed' %}text-gray-900{% else %}text-gray-400{% endif %}">Processing</div>
                                         </div>
-                                        <!-- Step 3 -->
                                         <div class="text-center w-1/4">
                                             <div class="w-8 h-8 mx-auto {% if order.status in 'Out for Delivery,Dispatched,Completed' %}bg-green-500 text-white ring-green-100{% else %}bg-gray-200 text-gray-400 ring-white{% endif %} rounded-full flex items-center justify-center text-sm font-bold ring-4 mb-2 transition-colors">🚚</div>
                                             <div class="text-xs font-bold {% if order.status in 'Out for Delivery,Dispatched,Completed' %}text-gray-900{% else %}text-gray-400{% endif %}">Shipped</div>
                                         </div>
-                                        <!-- Step 4 -->
                                         <div class="text-center w-1/4">
                                             <div class="w-8 h-8 mx-auto {% if order.status == 'Completed' %}bg-green-500 text-white ring-green-100{% else %}bg-gray-200 text-gray-400 ring-white{% endif %} rounded-full flex items-center justify-center text-sm font-bold ring-4 mb-2 transition-colors">🏠</div>
                                             <div class="text-xs font-bold {% if order.status == 'Completed' %}text-gray-900{% else %}text-gray-400{% endif %}">Delivered</div>
@@ -217,17 +213,17 @@
                                     {% elif order.status == 'Cancelled' %}
                                         <h6 class="font-extrabold text-red-500 m-0">🔴 Cancelled</h6>
                                     {% else %}
-                                        <h6 class="font-extrabold text-yellow-500 m-0">🟡 {{ order.status }}</h6>
+                                        <h6 class="font-extrabold text-yellow-600 m-0">🟡 {{ order.status }}</h6>
                                     {% endif %}
                                 </div>
-                                
+
                                 <div class="flex gap-2">
                                     {% if order.status != 'Cancelled' %}
-                                        <a href="{% url 'download_invoice' order.id %}" target="_blank" class="bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 font-bold text-xs px-4 py-2 rounded-lg shadow-sm transition">🧾 Download Bill</a>
+                                        <a href="{% url 'download_invoice' order.id %}" target="_blank" rel="noopener noreferrer" class="bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 font-bold text-xs px-4 py-2 rounded-lg shadow-sm transition">🧾 Download Bill</a>
                                     {% endif %}
-                                    
+
                                     {% if order.status == 'Pending' %}
-                                    <form action="{% url 'cancel_order' order.id %}" method="POST" class="m-0" onsubmit="return confirm('Are you sure you want to cancel?');">
+                                    <form action="{% url 'cancel_order' order.id %}" method="POST" class="m-0" onsubmit="return confirm('Are you sure you want to cancel this order?');">
                                         {% csrf_token %}
                                         <button type="submit" class="bg-white border border-red-200 text-red-500 hover:bg-red-50 font-bold text-xs px-4 py-2 rounded-lg shadow-sm transition">Cancel Order</button>
                                     </form>
@@ -239,7 +235,7 @@
                             <div class="bg-slate-50 border border-gray-100 p-4 rounded-xl">
                                 {% for item in order.items.all %}
                                 <div class="flex justify-between items-center mb-3 pb-3 border-b border-gray-200 last:border-0 last:mb-0 last:pb-0">
-                                    <span class="text-sm text-gray-700"><strong class="text-gray-900">{{ item.quantity }} x</strong> {{ item.product_name }} <span class="text-xs text-gray-400">(₹{{ item.price }} each)</span></span>
+                                    <span class="text-sm text-gray-700"><strong class="text-gray-900">{{ item.quantity }} x</strong> {{ item.product_name }} <span class="text-xs text-gray-400">(₹{{ item.price|floatformat:2 }} each)</span></span>
                                     <span class="font-bold text-gray-900 text-sm">₹{{ item.total_price|floatformat:2 }}</span>
                                 </div>
                                 {% empty %}
@@ -256,7 +252,7 @@
                                 </div>
                                 {% if order.tracking_url %}
                                 <div>
-                                    <a href="{{ order.tracking_url }}" target="_blank" class="bg-[#0c0d12] hover:bg-gray-800 text-[#D4AF37] font-bold text-xs px-5 py-2.5 rounded-lg shadow-md transition uppercase tracking-wide">Track Live</a>
+                                    <a href="{{ order.tracking_url }}" target="_blank" rel="noopener noreferrer" class="bg-[#0c0d12] hover:bg-gray-800 text-[#D4AF37] font-bold text-xs px-5 py-2.5 rounded-lg shadow-md transition uppercase tracking-wide">Track Live</a>
                                 </div>
                                 {% endif %}
                             </div>
@@ -277,24 +273,24 @@
                 <div x-show="activeTab === 'addresses'" x-cloak x-transition.opacity.duration.400ms x-data="{ openAddAddress: false }">
                     <div class="flex justify-between items-center mb-6 border-b border-gray-100 pb-3">
                         <h5 class="font-bold text-xl text-gray-900 m-0 font-['Jost']">Manage Addresses</h5>
-                        <button @click="openAddAddress = !openAddAddress" class="bg-white border border-gray-300 hover:bg-gray-50 text-[#0c0d12] font-bold text-xs px-4 py-2 rounded-lg shadow-sm transition uppercase tracking-wide">
+                        <button type="button" @click="openAddAddress = !openAddAddress" class="bg-white border border-gray-300 hover:bg-gray-50 text-[#0c0d12] font-bold text-xs px-4 py-2 rounded-lg shadow-sm transition uppercase tracking-wide">
                             + Add New Address
                         </button>
                     </div>
 
-                    <div x-show="openAddAddress" x-collapse class="mb-6">
+                    <div x-show="openAddAddress" x-cloak x-collapse class="mb-6">
                         <div class="bg-slate-50 border border-gray-200 rounded-2xl p-6 shadow-inner">
                             <h6 class="font-bold text-xs text-gray-500 uppercase tracking-wider mb-4">ADD A NEW ADDRESS</h6>
                             <form method="POST" action="{% url 'profile' %}#addresses" class="space-y-4">
                                 {% csrf_token %}
                                 <input type="hidden" name="action" value="add_address">
-                                
+
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <input type="text" name="name" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" placeholder="Full Name" required>
-                                    <input type="text" name="mobile" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" placeholder="10-digit mobile number" required>
+                                    <input type="tel" name="mobile" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" placeholder="10-digit mobile number" required>
                                 </div>
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    <input type="text" name="pincode" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" placeholder="Pincode" required>
+                                    <input type="text" name="pincode" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" placeholder="6-digit Pincode" required>
                                     <input type="text" name="locality" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" placeholder="Locality / Area" required>
                                 </div>
                                 <div>
@@ -303,13 +299,43 @@
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <input type="text" name="city" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" placeholder="City/District/Town" required>
                                     <select name="state" class="w-full bg-white border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none" required>
-                                        <option value="" disabled selected>--Select State--</option>
-                                        <option value="Rajasthan">Rajasthan</option>
-                                        <option value="Haryana">Haryana</option>
-                                        <option value="Delhi">Delhi</option>
-                                        <option value="Punjab">Punjab</option>
+                                        <option value="" disabled selected>-- Select State --</option>
+                                        <option value="Andhra Pradesh">Andhra Pradesh</option>
+                                        <option value="Arunachal Pradesh">Arunachal Pradesh</option>
+                                        <option value="Assam">Assam</option>
+                                        <option value="Bihar">Bihar</option>
+                                        <option value="Chhattisgarh">Chhattisgarh</option>
+                                        <option value="Goa">Goa</option>
                                         <option value="Gujarat">Gujarat</option>
+                                        <option value="Haryana">Haryana</option>
+                                        <option value="Himachal Pradesh">Himachal Pradesh</option>
+                                        <option value="Jharkhand">Jharkhand</option>
+                                        <option value="Karnataka">Karnataka</option>
+                                        <option value="Kerala">Kerala</option>
+                                        <option value="Madhya Pradesh">Madhya Pradesh</option>
                                         <option value="Maharashtra">Maharashtra</option>
+                                        <option value="Manipur">Manipur</option>
+                                        <option value="Meghalaya">Meghalaya</option>
+                                        <option value="Mizoram">Mizoram</option>
+                                        <option value="Nagaland">Nagaland</option>
+                                        <option value="Odisha">Odisha</option>
+                                        <option value="Punjab">Punjab</option>
+                                        <option value="Rajasthan">Rajasthan</option>
+                                        <option value="Sikkim">Sikkim</option>
+                                        <option value="Tamil Nadu">Tamil Nadu</option>
+                                        <option value="Telangana">Telangana</option>
+                                        <option value="Tripura">Tripura</option>
+                                        <option value="Uttar Pradesh">Uttar Pradesh</option>
+                                        <option value="Uttarakhand">Uttarakhand</option>
+                                        <option value="West Bengal">West Bengal</option>
+                                        <option value="Andaman and Nicobar Islands">Andaman and Nicobar Islands</option>
+                                        <option value="Chandigarh">Chandigarh</option>
+                                        <option value="Dadra and Nagar Haveli and Daman and Diu">Dadra and Nagar Haveli and Daman and Diu</option>
+                                        <option value="Delhi">Delhi</option>
+                                        <option value="Jammu and Kashmir">Jammu and Kashmir</option>
+                                        <option value="Ladakh">Ladakh</option>
+                                        <option value="Lakshadweep">Lakshadweep</option>
+                                        <option value="Puducherry">Puducherry</option>
                                     </select>
                                 </div>
                                 <div class="py-2">
@@ -322,6 +348,10 @@
                                         <label class="flex items-center gap-2 cursor-pointer">
                                             <input type="radio" name="address_type" value="Office" class="w-4 h-4 text-blue-900 focus:ring-blue-900">
                                             <span class="text-sm font-medium text-gray-700">Office</span>
+                                        </label>
+                                        <label class="flex items-center gap-2 cursor-pointer">
+                                            <input type="radio" name="address_type" value="Other" class="w-4 h-4 text-blue-900 focus:ring-blue-900">
+                                            <span class="text-sm font-medium text-gray-700">Other</span>
                                         </label>
                                     </div>
                                 </div>
@@ -337,7 +367,7 @@
                         {% for addr in addresses %}
                         <div class="bg-white border border-gray-200 rounded-2xl p-5 relative shadow-sm hover:shadow-md transition">
                             <span class="bg-gray-100 text-gray-600 text-[10px] font-bold px-2 py-1 rounded uppercase tracking-wide inline-block mb-3">{{ addr.address_type }}</span>
-                            
+
                             <div class="absolute top-4 right-4 flex gap-3">
                                 <a href="{% url 'edit_address' addr.id %}" class="text-blue-600 hover:text-blue-800 text-xs font-bold uppercase tracking-wide">Edit</a>
                                 <form method="POST" action="{% url 'delete_address' addr.id %}" class="m-0" onsubmit="return confirm('Delete this address?');">
@@ -360,7 +390,7 @@
                         {% endfor %}
                     </div>
                 </div>
-                
+
             </div>
         </div>
     </div>

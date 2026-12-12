@@ -18,16 +18,16 @@ DEBUG = False
 
 # Allowed hosts and trusted corporate endpoints
 ALLOWED_HOSTS = [
-    'cgsmart.in', 
-    'www.cgsmart.in', 
-    'my-online-store-ggbj.onrender.com', 
+    'cgsmart.in',
+    'www.cgsmart.in',
+    'my-online-store-ggbj.onrender.com',
 ]
 
 # CSRF Trusted Origins
 CSRF_TRUSTED_ORIGINS = [
-    'https://cgsmart.in', 
-    'https://www.cgsmart.in', 
-    'https://my-online-store-ggbj.onrender.com'
+    'https://cgsmart.in',
+    'https://www.cgsmart.in',
+    'https://my-online-store-ggbj.onrender.com',
 ]
 
 # Application definition
@@ -43,7 +43,7 @@ INSTALLED_APPS = [
     'rest_framework',
     'products',
     'django.contrib.sitemaps',
-    # 👇 Phase 2: Django Admin 2FA Security (OTP) 👇
+    # Phase 2: Django Admin 2FA Security (OTP)
     'django_otp',
     'django_otp.plugins.otp_totp',
     'django.contrib.postgres',
@@ -52,12 +52,12 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'store_backend.middleware.BlockBadBotsMiddleware',
-    'whitenoise.middleware.WhiteNoiseMiddleware',  
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    # 👇 Phase 2: OTP Middleware (hamesha Authentication ke theek neeche) 👇
+    # Phase 2: OTP Middleware (always directly below AuthenticationMiddleware)
     'django_otp.middleware.OTPMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -68,7 +68,7 @@ ROOT_URLCONF = 'store_backend.urls'
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [BASE_DIR / 'templates', BASE_DIR / 'products' / 'templates'], 
+        'DIRS': [BASE_DIR / 'templates', BASE_DIR / 'products' / 'templates'],
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
@@ -82,7 +82,7 @@ TEMPLATES = [
     },
 ]
 
-# Database Configuration 
+# Database Configuration
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
@@ -93,8 +93,9 @@ DATABASES = {
 if 'DATABASE_URL' in os.environ:
     DATABASES['default'] = dj_database_url.config(
         default=os.environ.get('DATABASE_URL'),
-        # 👇 Phase 1: Database Connection Pooling (10 mins) 👇
-        conn_max_age=600 
+        # Short pooling + health checks prevents Aiven stale connections & OOM
+        conn_max_age=60,
+        conn_health_checks=True,
     )
 
 # Password validation
@@ -117,23 +118,25 @@ USE_TZ = True
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 STATICFILES_DIRS = [BASE_DIR / 'static']
+
 MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
 
-# Legacy fallback for packages
-STATICFILES_STORAGE = 'django.contrib.staticfiles.storage.StaticFilesStorage'
+# Legacy fallback for third-party packages
+STATICFILES_STORAGE = 'whitenoise.storage.CompressedStaticFilesStorage'
 
-# Modern Django 4.2+ Storage Dictionary (No post-processing crash)
+# Modern Django 4.2+ Storage Dictionary (Compressed without manifest crash)
 STORAGES = {
     "default": {
         "BACKEND": "cloudinary_storage.storage.MediaCloudinaryStorage",
     },
     "staticfiles": {
-        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+        "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",
     },
 }
 
 # =====================================================================
-#                 SECURITY HARDENING & CSP SETTINGS
+#                 SECURITY HARDENING & SESSION SETTINGS
 # =====================================================================
 LOGIN_REDIRECT_URL = '/'
 LOGOUT_REDIRECT_URL = '/'
@@ -150,30 +153,23 @@ SESSION_COOKIE_HTTPONLY = True
 CSRF_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_SAMESITE = 'Lax'
-SESSION_EXPIRE_AT_BROWSER_CLOSE = True
-SESSION_COOKIE_AGE = 3600
+
+# Keep customer carts & logins persistent across mobile browser restarts (14 days)
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 14
 
 SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = 'DENY'
 SECURE_REFERRER_POLICY = "same-origin"
 
-# Content Security Policy (CSP) Directives
-SECURE_CSP_POLICY = False
-CSP_DEFAULT_SRC = ("'self'",)
-CSP_IMG_SRC = ("'self'", "data:", "https://res.cloudinary.com", "https://images.unsplash.com")
-CSP_SCRIPT_SRC = ("'self'", "'unsafe-inline'", "'unsafe-eval'", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com")
-CSP_CONNECT_SRC = ("'self'", "https://www.cgsmart.in", "https://*.cgsmart.in", "https://api.brevo.com", "https://static.cloudflareinsights.com")
-CSP_FRAME_SRC = ("'self'", "https://www.google.com")
-CSP_WORKER_SRC = ("'self'",)
-
 # =====================================================================
 #                 EMAIL & CLOUDINARY CONFIGURATION
 # =====================================================================
 EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = 'smtp-relay.brevo.com'
-EMAIL_PORT = 587  
-EMAIL_HOST_USER = 'b368f6001@smtp-brevo.com'  
+EMAIL_PORT = 587
+EMAIL_HOST_USER = 'b368f6001@smtp-brevo.com'
 EMAIL_HOST_PASSWORD = os.environ.get('BREVO_PASSWORD')
 EMAIL_USE_TLS = True
 EMAIL_USE_SSL = False
@@ -208,29 +204,28 @@ LOGGING = {
     },
     'loggers': {
         'django': {
-            'handlers': ['console'], 
+            'handlers': ['console'],
             'level': 'ERROR',
             'propagate': True,
         },
     },
 }
 
-# 🌟 ERP Bulk Update ke liye Form Field Limit badhana (Default 1000 hota hai)
+# ERP Bulk Update ke liye Form Field Limit badhana (Default 1000 hota hai)
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 10000
 
 # =====================================================================
-#                 CELERY & REDIS SETTINGS (WITH AIVEN SSL FIX)
+#                 CELERY, REDIS & CACHE SETTINGS (AIVEN SSL FIX)
 # =====================================================================
-# 1. Render से URL लें
 RAW_REDIS_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
 
-# 2. Aiven के 'rediss://' (SSL) वाले URL की बीमारी का इलाज
+# Safe query param handling for Celery's rediss:// SSL requirement
 if RAW_REDIS_URL.startswith('rediss://') and 'ssl_cert_reqs' not in RAW_REDIS_URL:
-    CELERY_REDIS_URL = f"{RAW_REDIS_URL}?ssl_cert_reqs=CERT_NONE"
+    sep = '&' if '?' in RAW_REDIS_URL else '?'
+    CELERY_REDIS_URL = f"{RAW_REDIS_URL}{sep}ssl_cert_reqs=CERT_NONE"
 else:
     CELERY_REDIS_URL = RAW_REDIS_URL
 
-# 3. अब इस फिक्स किए हुए URL को Celery में डाल दें
 CELERY_BROKER_URL = CELERY_REDIS_URL
 CELERY_RESULT_BACKEND = CELERY_REDIS_URL
 
@@ -239,7 +234,6 @@ CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'Asia/Kolkata'
 
-# 👇 4. Aiven Redis Connection Drop Fix (Har 30 sec me connection alive rakhega) 👇
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_BROKER_TRANSPORT_OPTIONS = {
     'health_check_interval': 30,
@@ -249,3 +243,22 @@ CELERY_RESULT_BACKEND_TRANSPORT_OPTIONS = {
     'health_check_interval': 30,
     'socket_keepalive': True,
 }
+
+# Shared Cache for django-ratelimit across Gunicorn workers
+if os.environ.get('REDIS_URL'):
+    _redis_cache_options = {}
+    if RAW_REDIS_URL.startswith('rediss://') and 'ssl_cert_reqs' not in RAW_REDIS_URL:
+        _redis_cache_options['ssl_cert_reqs'] = None
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': RAW_REDIS_URL,
+            'OPTIONS': _redis_cache_options,
+        }
+    }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        }
+    }

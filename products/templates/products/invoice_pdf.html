@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Tax Invoice</title>
+    <title>Tax Invoice - {{ bill_no }}</title>
     <style>
         @page {
             size: A4;
@@ -18,17 +18,16 @@
         body {
             font-family: Helvetica, Arial, sans-serif;
             font-size: 11px;
-            color: #000000; /* Pure black for crisp Dot-Matrix/Thermal Print */
+            color: #000000;
         }
-        
         .header-table {
             width: 100%;
-            margin-bottom: 25px;
-            border-bottom: 3px solid #222222; /* Darkened for print */
-            padding-bottom: 15px;
+            margin-bottom: 22px;
+            border-bottom: 3px solid #222222;
+            padding-bottom: 14px;
         }
         .company-name {
-            font-size: 26px;
+            font-size: 24px;
             font-weight: bold;
             color: #111111;
             text-transform: uppercase;
@@ -42,18 +41,17 @@
             margin-top: 4px;
         }
         .document-title {
-            font-size: 24px;
+            font-size: 22px;
             font-weight: bold;
             color: #000000;
             text-align: right;
             text-transform: uppercase;
             letter-spacing: 2px;
         }
-        
         .info-table {
             width: 100%;
-            margin-bottom: 25px;
-            border: 1px solid #333333; /* Darker border for printer */
+            margin-bottom: 22px;
+            border: 1px solid #333333;
         }
         .info-table td {
             vertical-align: top;
@@ -62,7 +60,6 @@
             border-right: 1px solid #333333;
         }
         .info-table td.last { border-right: none; }
-        
         .section-title {
             font-size: 10px;
             font-weight: bold;
@@ -73,16 +70,15 @@
             margin-bottom: 6px;
         }
         .info-text { font-size: 11px; line-height: 1.6; color: #111; }
-        
         .items-table {
             width: 100%;
             border-collapse: collapse;
             margin-bottom: 20px;
         }
         .items-table th {
-            background-color: #222222; /* B&W Print Friendly */
+            background-color: #222222;
             color: #ffffff;
-            padding: 7px 8px; 
+            padding: 7px 8px;
             text-align: left;
             font-size: 10px;
             font-weight: bold;
@@ -90,15 +86,14 @@
             border: 1px solid #222222;
         }
         .items-table td {
-            padding: 10px 8px;
+            padding: 9px 8px;
             border: 1px solid #888888;
             font-size: 11px;
         }
         .items-table tr.alt-row td { background-color: #F8F8F8; }
         .right-align { text-align: right; }
         .center-align { text-align: center; }
-        
-        .totals-table { width: 100%; margin-bottom: 30px; }
+        .totals-table { width: 100%; margin-bottom: 28px; }
         .terms-box {
             background-color: #F8F8F8;
             border-left: 3px solid #333333;
@@ -111,13 +106,12 @@
         .totals-calc td { padding: 6px 10px; font-size: 11px; border-bottom: 1px solid #888888; }
         .totals-calc tr.tax-row td { color: #444444; font-size: 10px; }
         .grand-total-row td {
-            font-size: 14px;
+            font-size: 13px;
             font-weight: bold;
             color: #ffffff;
-            background-color: #000000; /* Contrast punch for invoice totals */
+            background-color: #000000;
             border: none;
         }
-        
         .footer-section { width: 100%; margin-top: 10px; }
         .qr-code { border: 1px solid #333; padding: 4px; background-color: white; }
         .sign-box {
@@ -130,7 +124,6 @@
             float: right;
             color: #000000;
         }
-        
         #footerContent {
             text-align: center;
             font-size: 9px;
@@ -167,7 +160,7 @@
                 <div class="section-title">Billed By</div>
                 <div class="info-text">
                     <strong>{{ company_name|default:"Chachan General Store" }}</strong><br>
-                    GSTIN: {{ gstin|default:"08ABCDE1234F1Z5" }}<br>
+                    {% if gstin %}GSTIN: {{ gstin }}<br>{% endif %}
                     {{ store_address|default:"Main Market, Nohar" }}<br>
                     Rajasthan - 335523<br>
                     Phone: {{ store_phone|default:"+91 73570 73316" }}
@@ -186,8 +179,9 @@
                 <div class="section-title">Invoice Details</div>
                 <div class="info-text">
                     <strong>Invoice No:</strong> {{ bill_no }}<br>
+                    {% if order.order_id %}<strong>Order Ref:</strong> {{ order.order_id }}<br>{% endif %}
                     <strong>Date:</strong> {{ order.created_at|date:"d M Y, h:i A" }}<br>
-                    <strong>Payment Mode:</strong> {{ order.payment_mode|default:"Online / COD" }}<br>
+                    <strong>Payment:</strong> {{ order.payment_mode|default:"Online / COD" }} ({{ order.payment_status }})<br>
                     <strong>Status:</strong> <span style="font-weight:bold;">{{ order.status }}</span>
                 </div>
             </td>
@@ -198,12 +192,12 @@
     <table class="items-table">
         <thead>
             <tr>
-                <th class="center-align" style="width: 5%;">S.No</th>
-                <th style="width: 35%;">Product Description</th>
+                <th class="center-align" style="width: 6%;">S.No</th>
+                <th style="width: 36%;">Product Description</th>
                 <th class="center-align" style="width: 12%;">HSN/SAC</th>
                 <th class="center-align" style="width: 8%;">Qty</th>
                 <th class="right-align" style="width: 12%;">Rate</th>
-                <th class="center-align" style="width: 10%;">Tax %</th>
+                <th class="center-align" style="width: 8%;">Tax %</th>
                 <th class="right-align" style="width: 18%;">Amount (Inc. GST)</th>
             </tr>
         </thead>
@@ -212,11 +206,11 @@
             <tr class="{% cycle '' 'alt-row' %}">
                 <td class="center-align">{{ forloop.counter }}</td>
                 <td><strong>{{ item.product_name }}</strong></td>
-                <td class="center-align">{{ item.hsn_code|default:item.product.hsn_code|default:"-" }}</td>
+                <td class="center-align">{{ item.hsn_code|default:"-" }}</td>
                 <td class="center-align">{{ item.quantity }}</td>
-                <td class="right-align">₹ {{ item.price }}</td>
+                <td class="right-align">Rs. {{ item.price|floatformat:2 }}</td>
                 <td class="center-align">18%</td>
-                <td class="right-align">₹ {{ item.total_price|floatformat:2 }}</td>
+                <td class="right-align">Rs. {{ item.total_price|floatformat:2 }}</td>
             </tr>
             {% empty %}
             <tr>
@@ -231,7 +225,7 @@
         <tr>
             <td style="width: 55%; padding-right: 20px; vertical-align: top;">
                 <div class="terms-box">
-                    <strong>Terms & Conditions:</strong><br>
+                    <strong>Terms &amp; Conditions:</strong><br>
                     1. All disputes are subject to Nohar, Rajasthan jurisdiction.<br>
                     2. Items once sold cannot be returned without the original receipt.<br>
                     3. Warranty as per manufacturer terms.
@@ -241,19 +235,19 @@
                 <table class="totals-calc">
                     <tr>
                         <td class="right-align">Taxable Value:</td>
-                        <td class="right-align" style="width: 40%;">₹ {{ subtotal|floatformat:2 }}</td> 
+                        <td class="right-align" style="width: 42%;">Rs. {{ subtotal|floatformat:2 }}</td>
                     </tr>
                     <tr class="tax-row">
                         <td class="right-align">Add: CGST (9%):</td>
-                        <td class="right-align">₹ {{ cgst|floatformat:2 }}</td>
+                        <td class="right-align">Rs. {{ cgst|floatformat:2 }}</td>
                     </tr>
                     <tr class="tax-row">
                         <td class="right-align">Add: SGST (9%):</td>
-                        <td class="right-align">₹ {{ sgst|floatformat:2 }}</td>
+                        <td class="right-align">Rs. {{ sgst|floatformat:2 }}</td>
                     </tr>
                     <tr class="grand-total-row">
                         <td class="right-align">GRAND TOTAL:</td>
-                        <td class="right-align">₹ {{ order.total_amount }}</td>
+                        <td class="right-align">Rs. {{ order.total_amount|floatformat:2 }}</td>
                     </tr>
                 </table>
             </td>
@@ -277,7 +271,7 @@
 
     <!-- BOTTOM FOOTER -->
     <div id="footerContent">
-        Thank you for shopping with {{ company_name|default:"Chachan General Store" }} • This is a computer-generated tax invoice and does not require a physical signature.
+        Thank you for shopping with {{ company_name|default:"Chachan General Store" }} | This is a computer-generated tax invoice and does not require a physical signature.
     </div>
 
 </body>
