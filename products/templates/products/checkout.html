@@ -4,12 +4,18 @@
 {% block title %}Secure Checkout | CGS MART Nohar{% endblock %}
 
 {% block content %}
-<div class="max-w-[1200px] mx-auto px-4 py-8 mb-24" 
-     x-data="{ 
-         total: parseFloat('{{ final_total|default:0 }}') || 0, 
-         discount: 0, 
-         promo: '', 
-         walletBal: parseFloat('{{ profile.wallet_balance|default:0 }}') || 0, 
+<div class="max-w-[1200px] mx-auto px-4 py-8 mb-24"
+     @pageshow.window="submitting = false"
+     x-data="{
+         total: parseFloat('{{ final_total|default:0 }}') || 0,
+         payableSubtotal: Math.max(0, (parseFloat('{{ cart_total|default:0 }}') || 0) - (parseFloat('{{ hidden_discount_total|default:0 }}') || 0)),
+         discount: 0,
+         promo: '',
+         code: '',
+         msg: '',
+         type: '',
+         checking: false,
+         walletBal: parseFloat('{{ profile.wallet_balance|default:0 }}') || 0,
          useWallet: false,
          submitting: false,
          get walletDeduction() {
@@ -18,18 +24,52 @@
          },
          get netPayable() {
              return Math.max(0, this.total - this.discount - this.walletDeduction).toFixed(2);
+         },
+         async applyCoupon() {
+             const cleanCode = this.code.trim().toUpperCase();
+             if (!cleanCode) return;
+             this.checking = true;
+             try {
+                 const res = await fetch(`{% url 'check_coupon_ajax' %}?code=${encodeURIComponent(cleanCode)}&cart_total=${this.payableSubtotal.toFixed(2)}`, {
+                     credentials: 'same-origin'
+                 });
+                 const d = await res.json();
+                 this.checking = false;
+                 if (d.status === 'found') {
+                     this.msg = '✅ ' + d.message;
+                     this.type = 'success';
+                     this.discount = parseFloat(d.discount_amount) || 0;
+                     this.promo = cleanCode;
+                 } else {
+                     this.msg = '❌ ' + (d.message || 'Invalid coupon code.');
+                     this.type = 'error';
+                     this.discount = 0;
+                     this.promo = '';
+                 }
+             } catch (err) {
+                 this.checking = false;
+                 this.msg = '❌ Unable to verify coupon right now.';
+                 this.type = 'error';
+             }
+         },
+         removeCoupon() {
+             this.code = '';
+             this.promo = '';
+             this.discount = 0;
+             this.msg = '';
+             this.type = '';
          }
      }">
     <form method="POST" action="{% url 'checkout' %}" @submit="submitting = true" class="flex flex-col lg:flex-row gap-6">
         {% csrf_token %}
-        
+
         <!-- Left Side: Steps -->
         <div class="w-full lg:w-2/3 space-y-5">
-            
+
             <!-- Step 1: Login Status -->
             <div class="bg-white/95 rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
                 <div class="bg-gray-50 px-6 py-4 flex items-center font-['Jost'] font-bold text-gray-600">
-                    <span class="bg-gray-200 text-gray-600 w-7 h-7 flex items-center justify-center rounded-lg text-sm mr-4">1</span> LOGIN 
+                    <span class="bg-gray-200 text-gray-600 w-7 h-7 flex items-center justify-center rounded-lg text-sm mr-4">1</span> LOGIN
                     <span class="ml-4 text-gray-900">{% if user.is_authenticated %}{{ user.first_name|default:user.username }}{% else %}Guest Checkout{% endif %}</span>
                     <span class="ml-auto text-green-600 font-extrabold">✔</span>
                 </div>
@@ -55,7 +95,7 @@
                                 </div>
                             </label>
                             {% endfor %}
-                            
+
                             <label class="block bg-white border border-gray-200 p-4 rounded-xl cursor-pointer hover:bg-gray-50 transition">
                                 <input type="radio" name="address_id" value="" @change="addressType = 'new'" class="text-blue-900 focus:ring-blue-900">
                                 <span class="ml-2 font-bold text-blue-900">+ Add a New Delivery Address</span>
@@ -90,40 +130,8 @@
                 </div>
             </div>
 
-            <!-- Promo Code (Alpine logic with Enter-key protection & loading state) -->
-            <div class="bg-white/95 rounded-2xl border border-gray-200 shadow-sm p-6" 
-                 x-data="{ 
-                     code: '', 
-                     msg: '', 
-                     type: '', 
-                     checking: false,
-                     applyCoupon() {
-                         const cleanCode = this.code.trim().toUpperCase();
-                         if (!cleanCode) return;
-                         this.checking = true;
-                         fetch(`/check-coupon-ajax/?code=${encodeURIComponent(cleanCode)}&cart_total={{ final_total }}`)
-                             .then(r => r.json())
-                             .then(d => {
-                                 this.checking = false;
-                                 if (d.status === 'found') {
-                                     this.msg = '✅ ' + d.message;
-                                     this.type = 'success';
-                                     discount = parseFloat(d.discount_amount) || 0;
-                                     promo = cleanCode;
-                                 } else {
-                                     this.msg = '❌ ' + (d.message || 'Invalid coupon code.');
-                                     this.type = 'error';
-                                     discount = 0;
-                                     promo = '';
-                                 }
-                             })
-                             .catch(() => {
-                                 this.checking = false;
-                                 this.msg = '❌ Unable to verify coupon right now.';
-                                 this.type = 'error';
-                             });
-                     }
-                 }">
+            <!-- Promo Code (Unified Alpine Scope) -->
+            <div class="bg-white/95 rounded-2xl border border-gray-200 shadow-sm p-6">
                 <label class="font-bold text-xs text-gray-500 tracking-wider mb-2 block uppercase">Have a Promo Code?</label>
                 <div class="flex border border-gray-300 rounded-xl overflow-hidden focus-within:ring-2 focus-within:ring-blue-900">
                     <input type="text" x-model="code" @keydown.enter.prevent="applyCoupon()" class="flex-1 px-4 py-3 text-sm font-bold uppercase outline-none" placeholder="ENTER CODE (e.g. CGSMART10)">
@@ -132,7 +140,10 @@
                         <span x-show="checking" x-cloak>⏳</span>
                     </button>
                 </div>
-                <div x-show="msg" x-text="msg" :class="type === 'success' ? 'text-green-600' : 'text-red-600'" class="text-sm font-bold mt-2" x-cloak></div>
+                <div class="flex items-center justify-between mt-2" x-show="msg" x-cloak>
+                    <div x-text="msg" :class="type === 'success' ? 'text-green-600' : 'text-red-600'" class="text-sm font-bold"></div>
+                    <button type="button" x-show="promo" @click="removeCoupon()" class="text-xs font-bold text-gray-500 hover:text-red-600 underline">Remove</button>
+                </div>
                 <input type="hidden" name="promo_code" :value="promo">
             </div>
 
@@ -143,7 +154,7 @@
                 <span class="ml-3 font-bold text-gray-900">Use Store Wallet Balance <span class="text-green-700 ml-1">(Available: ₹{{ profile.wallet_balance }})</span></span>
             </label>
             {% endif %}
-            
+
             <!-- Step 3: Payment Options -->
             <div class="bg-white/95 rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
                 <div class="bg-white px-6 py-4 flex items-center font-['Jost'] font-bold text-gray-900 border-b border-gray-100">
@@ -151,7 +162,7 @@
                 </div>
                 <div class="p-6">
                     <label class="flex items-center cursor-pointer mb-2">
-                        <input type="radio" name="payment_mode" value="whatsapp" checked class="w-5 h-5 text-green-600 focus:ring-green-500">
+                        <input type="radio" name="payment_mode" value="WhatsApp / UPI / Cash on Delivery (COD)" checked class="w-5 h-5 text-green-600 focus:ring-green-500">
                         <span class="ml-3 font-bold text-gray-900 flex items-center"><span class="text-2xl mr-2 text-[#25D366]">💬</span> Pay via WhatsApp / UPI / Cash on Delivery (COD)</span>
                     </label>
                     <p class="text-xs text-gray-500 ml-8 pl-1 mb-0 leading-relaxed">Securely generate your invoice and verify delivery via 4-digit OTP.</p>
@@ -174,7 +185,7 @@
                         <span class="font-bold">− ₹{{ total_savings|floatformat:2 }}</span>
                     </div>
                     {% endif %}
-                    
+
                     <div class="flex justify-between text-green-600" x-show="discount > 0" x-cloak>
                         <span>Coupon Applied (<span x-text="promo"></span>)</span>
                         <span class="font-bold">− ₹<span x-text="discount.toFixed(2)"></span></span>

@@ -6,6 +6,7 @@ from django.views.static import serve
 from django.contrib.auth import views as auth_views
 from django.http import HttpResponse
 from django.contrib.sitemaps.views import sitemap
+from django.views.decorators.cache import never_cache
 from django.views.generic import TemplateView
 
 # App Imports
@@ -43,10 +44,11 @@ urlpatterns = [
     # ==========================================
     # 🔐 ADMIN & SYSTEM HEALTH
     # ==========================================
+    # Keep custom admin sub-routes ABOVE admin.site.urls so they are not shadowed
+    path('secret-cgs-main/security/terminate-sessions/', terminate_all_sessions_view, name='terminate_sessions'),
     path('secret-cgs-main/', admin.site.urls),
     path('ping/', ping, name='ping'),
     path('keep-alive-ping/', lambda request: HttpResponse("CGS MART is Awake!"), name='keep_alive_ping'),
-    path('secret-cgs-main/security/terminate-sessions/', terminate_all_sessions_view, name='terminate_sessions'),
     path('test-celery/', views.test_celery_view, name='test_celery'),
 
     # ==========================================
@@ -132,7 +134,7 @@ urlpatterns = [
     path('sitemap.xml', sitemap, {'sitemaps': sitemaps}, name='sitemap'),
     path('robots.txt', TemplateView.as_view(template_name="robots.txt", content_type="text/plain")),
     path('manifest.json', TemplateView.as_view(template_name="manifest.json", content_type="application/json")),
-    path('sw.js', TemplateView.as_view(template_name="sw.js", content_type="application/javascript")),
+    path('sw.js', never_cache(TemplateView.as_view(template_name="sw.js", content_type="application/javascript"))),
 
     # ==========================================
     # 🤖 AI & UTILITIES
@@ -157,9 +159,9 @@ urlpatterns = [
     path('cgs-erp/products/add/', views.erp_add_product, name='erp_add_product'),
     path('cgs-erp/pos/', views.erp_pos_billing, name='erp_pos'),
     path('cgs-erp/ledger/', views.erp_customer_ledger, name='erp_ledger'),
-    path('cgs-erp/ledger/', views.erp_customer_ledger, name='erp_customer_ledger'),
+    path('cgs-erp/customer-ledger/', views.erp_customer_ledger, name='erp_customer_ledger'),
     path('cgs-erp/settings/', views.erp_store_settings, name='erp_settings'),
-    path('cgs-erp/settings/', views.erp_store_settings, name='erp_store_settings'),
+    path('cgs-erp/store-settings/', views.erp_store_settings, name='erp_store_settings'),
     path('cgs-erp/expenses/', views.erp_expenses, name='erp_expenses'),
     path('cgs-erp/supplier-ledger/', views.erp_supplier_ledger, name='erp_supplier_ledger'),
     path('cgs-erp/gst-report/', views.erp_gst_report, name='erp_gst_report'),

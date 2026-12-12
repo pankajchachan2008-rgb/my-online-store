@@ -559,12 +559,12 @@ def _add_item_to_cart(request, product_id):
     messages.success(request, f"🛒 {item_name} cart mein add hua!")
     return redirect(_safe_redirect_url(request))
 
-
+@csrf_exempt
 @require_POST
 def add_to_cart(request, product_id):
     return _add_item_to_cart(request, product_id)
 
-
+@never_cache
 def cart_detail(request):
     cart_data = _load_live_cart(request)
     return render(request, 'products/cart_detail.html', {
@@ -572,7 +572,7 @@ def cart_detail(request):
         'cart_total': cart_data['subtotal'],
     })
 
-
+@never_cache
 def checkout_page(request):
     cart_data = _load_live_cart(request)
     if not cart_data['items']:

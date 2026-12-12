@@ -4,10 +4,10 @@
 {% block title %}Shopping Cart | CGS MART Nohar{% endblock %}
 
 {% block content %}
-<div class="max-w-[1200px] mx-auto px-4 py-8 mb-32 lg:mb-20 font-['Jost']" 
-     x-data="{ 
-        cartTotal: parseFloat('{{ cart_total|default:0 }}') || 0, 
-        isWinner: false, 
+<div class="max-w-[1200px] mx-auto px-4 py-8 mb-32 lg:mb-20 font-['Jost']"
+     x-data="{
+        cartTotal: parseFloat('{{ cart_total|default:0 }}') || 0,
+        isWinner: false,
         scratched: false,
         copied: false,
         init() {
@@ -28,12 +28,14 @@
             sessionStorage.setItem('cgs_scratched', 'true');
         },
         copyCode(code) {
-            navigator.clipboard.writeText(code);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(code).catch(() => {});
+            }
             this.copied = true;
             setTimeout(() => { this.copied = false; }, 2000);
         }
      }">
-    
+
     <!-- 🌟 Upsell Alert & Scratch Card (Alpine Logic) -->
     <div class="flex justify-center mb-6">
         <div class="w-full">
@@ -41,7 +43,7 @@
             <div x-show="cartTotal > 0 && cartTotal < 699" x-cloak class="bg-blue-50/95 border border-blue-600 text-center font-semibold text-gray-900 px-4 py-3 rounded-xl shadow-sm">
                 ✨ Sirf <strong class="text-red-600">₹<span x-text="(699 - cartTotal).toFixed(2)"></span></strong> ka samaan aur add karein aur Next Order ke liye <strong class="text-blue-700">Surprise Scratch Card</strong> jeetein!
             </div>
-            
+
             <!-- Scratch Card -->
             <div x-show="cartTotal >= 699" x-cloak class="bg-gradient-to-br from-blue-600 to-blue-800 rounded-2xl shadow-md p-5 text-center mb-4 border border-blue-500">
                 <h5 class="font-bold text-white mb-3 text-lg">🎉 You Got a Scratch Card!</h5>
@@ -77,20 +79,20 @@
     </div>
 
     <div class="flex flex-col lg:flex-row gap-6 items-start">
-        
+
         <!-- LEFT SIDE: CART ITEMS -->
         <div class="w-full lg:w-2/3">
             <div class="bg-white/95 rounded-2xl shadow-[0_2px_12px_rgba(0,0,0,0.05)] border border-gray-200 overflow-hidden">
                 <div class="px-6 py-4 border-b border-gray-100 flex justify-between items-center bg-gray-50/70">
-                    <h4 class="font-bold text-gray-900 text-lg m-0">My Cart ({{ cart_items|length }})</h4>
+                    <h4 class="font-bold text-gray-900 text-lg m-0">My Cart ({{ cart_items|length }} item{{ cart_items|length|pluralize }})</h4>
                     <a href="{% url 'home' %}#full-collection" class="text-xs font-bold text-blue-700 hover:underline">+ Add More Items</a>
                 </div>
-                
+
                 {% if cart_items %}
                     <div class="divide-y divide-gray-100">
                         {% for item in cart_items %}
                         <div class="p-5 md:p-6 flex flex-col md:flex-row gap-5 group hover:bg-slate-50/80 transition">
-                            
+
                             <!-- Product Image & Mobile Quantity Controls -->
                             <div class="w-28 flex-shrink-0 mx-auto md:mx-0">
                                 <a href="{% url 'product_detail' item.product.id %}" class="block">
@@ -100,21 +102,21 @@
                                         <div class="w-full h-28 bg-gray-100 flex items-center justify-center rounded-xl text-xs text-gray-400">No Image</div>
                                     {% endif %}
                                 </a>
-                                
+
                                 <!-- Mobile-only Quantity Control -->
                                 <div class="flex md:hidden justify-center items-center mt-4">
                                     <form method="POST" action="{% url 'update_cart_item' item.key 'decrease' %}">
                                         {% csrf_token %}
-                                        <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100 disabled:opacity-40" {% if item.quantity == 1 %}disabled{% endif %} aria-label="Decrease quantity">−</button>
+                                        <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed" {% if item.quantity <= 1 %}disabled{% endif %} aria-label="Decrease quantity">−</button>
                                     </form>
                                     <input type="text" value="{{ item.quantity }}" readonly class="w-10 text-center text-sm font-bold bg-transparent outline-none">
                                     <form method="POST" action="{% url 'update_cart_item' item.key 'increase' %}">
                                         {% csrf_token %}
-                                        <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100" aria-label="Increase quantity">+</button>
+                                        <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed" {% if item.available_stock is not None and item.quantity >= item.available_stock %}disabled{% endif %} aria-label="Increase quantity">+</button>
                                     </form>
                                 </div>
                             </div>
-                            
+
                             <!-- Product Details -->
                             <div class="flex-grow flex flex-col justify-between">
                                 <div>
@@ -122,16 +124,24 @@
                                         <h5 class="font-semibold text-base line-clamp-2 leading-snug mb-1">{{ item.name }}</h5>
                                     </a>
                                     <p class="text-xs text-gray-500 mb-2">Seller: CGSMART Retail <span class="text-green-600 font-bold ml-1">✅ Verified</span></p>
-                                    
-                                    <div class="flex items-center gap-2 mb-2 flex-wrap">
-                                        <span class="font-extrabold text-xl text-gray-900">₹{{ item.unit_price }}</span>
-                                        {% if item.product.mrp and item.product.mrp > item.unit_price %}
-                                            <span class="text-sm text-gray-400 line-through">₹{{ item.product.mrp }}</span>
-                                        {% endif %}
-                                        {% if item.product.discount_percentage > 0 %}
-                                            <span class="text-xs font-bold bg-green-100 text-green-700 px-2 py-0.5 rounded">{{ item.product.discount_percentage }}% Off</span>
+
+                                    <div class="flex items-center gap-2 mb-1 flex-wrap">
+                                        <span class="font-extrabold text-xl text-gray-900">₹{{ item.unit_price|floatformat:2 }}</span>
+                                        {% if not item.variant and item.product.mrp and item.product.mrp > item.unit_price %}
+                                            <span class="text-sm text-gray-400 line-through">₹{{ item.product.mrp|floatformat:2 }}</span>
+                                            {% if item.product.discount_percentage > 0 %}
+                                                <span class="text-xs font-bold bg-green-100 text-green-700 px-2 py-0.5 rounded">{{ item.product.discount_percentage }}% Off</span>
+                                            {% endif %}
                                         {% endif %}
                                     </div>
+
+                                    {% if item.quantity > 1 %}
+                                        <p class="text-xs font-bold text-gray-600 mb-1">Subtotal ({{ item.quantity }} × ₹{{ item.unit_price|floatformat:2 }}): <span class="text-gray-900">₹{{ item.total_price|floatformat:2 }}</span></p>
+                                    {% endif %}
+
+                                    {% if item.available_stock is not None and item.quantity >= item.available_stock %}
+                                        <p class="text-[11px] font-bold text-amber-600 mb-1">Max available stock ({{ item.available_stock }}) added</p>
+                                    {% endif %}
                                 </div>
 
                                 <!-- Desktop Controls -->
@@ -139,12 +149,12 @@
                                     <div class="flex items-center">
                                         <form method="POST" action="{% url 'update_cart_item' item.key 'decrease' %}">
                                             {% csrf_token %}
-                                            <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100 disabled:opacity-40" {% if item.quantity == 1 %}disabled{% endif %} aria-label="Decrease quantity">−</button>
+                                            <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed" {% if item.quantity <= 1 %}disabled{% endif %} aria-label="Decrease quantity">−</button>
                                         </form>
                                         <input type="text" value="{{ item.quantity }}" readonly class="w-12 text-center text-sm font-bold bg-transparent outline-none">
                                         <form method="POST" action="{% url 'update_cart_item' item.key 'increase' %}">
                                             {% csrf_token %}
-                                            <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100" aria-label="Increase quantity">+</button>
+                                            <button type="submit" class="w-8 h-8 rounded-full border border-gray-300 bg-white flex items-center justify-center font-bold text-gray-700 hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed" {% if item.available_stock is not None and item.quantity >= item.available_stock %}disabled{% endif %} aria-label="Increase quantity">+</button>
                                         </form>
                                     </div>
                                     <form method="POST" action="{% url 'update_cart_item' item.key 'remove' %}" class="ml-6">
@@ -152,7 +162,7 @@
                                         <button type="submit" class="font-bold text-sm text-gray-600 hover:text-red-600 uppercase tracking-wide transition">🗑 Remove</button>
                                     </form>
                                 </div>
-                                
+
                                 <!-- Mobile Remove Button -->
                                 <form method="POST" action="{% url 'update_cart_item' item.key 'remove' %}" class="block md:hidden border-t border-gray-100 mt-4 pt-3 text-center">
                                     {% csrf_token %}
@@ -162,7 +172,7 @@
                         </div>
                         {% endfor %}
                     </div>
-                    
+
                     <div class="p-4 bg-white border-t border-gray-100 hidden lg:flex justify-between items-center sticky bottom-0 rounded-b-2xl shadow-[0_-4px_10px_rgba(0,0,0,0.02)]">
                         <span class="text-xs text-gray-500 font-medium">⚡ 10 Mins - 1 Hour Delivery in Nohar</span>
                         <a href="{% url 'checkout' %}" class="bg-orange-500 hover:bg-orange-600 text-gray-900 font-bold uppercase tracking-widest px-8 py-3.5 rounded-xl shadow-md transition transform hover:-translate-y-0.5 text-decoration-none">Place Order ➔</a>
@@ -189,31 +199,31 @@
                 </div>
                 <div class="p-6 space-y-4">
                     <div class="flex justify-between text-gray-700 text-sm">
-                        <span>Price ({{ cart_items|length }} items)</span>
-                        <span class="font-bold text-gray-900">₹{{ cart_total }}</span>
+                        <span>Price ({{ cart_items|length }} item{{ cart_items|length|pluralize }})</span>
+                        <span class="font-bold text-gray-900">₹{{ cart_total|floatformat:2 }}</span>
                     </div>
-                    
+
                     <div class="flex justify-between text-gray-700 text-sm border-b border-dashed border-gray-200 pb-4">
                         <span>Delivery Charges</span>
                         <span class="text-green-600 font-bold">Calculated at checkout</span>
                     </div>
-                    
+
                     <div class="flex justify-between text-lg font-extrabold text-gray-900 py-2 border-b border-dashed border-gray-200">
                         <span>Total Amount</span>
-                        <span>₹{{ cart_total }}</span>
+                        <span>₹{{ cart_total|floatformat:2 }}</span>
                     </div>
-                    
+
                     <p class="text-green-600 font-bold text-xs text-center pt-1 mb-0">
                         ✨ Apply promo codes & wallet balance on the next step.
                     </p>
                 </div>
             </div>
-            
+
             <!-- Mobile Sticky Footer for Place Order (Positioned above base.html bottom nav) -->
             <div class="lg:hidden fixed bottom-[68px] left-0 w-full bg-white/95 backdrop-blur-md shadow-[0_-4px_15px_rgba(0,0,0,0.08)] px-4 py-3 z-40 border-t border-gray-200 flex justify-between items-center">
                 <div>
                     <div class="text-gray-500 text-[10px] font-bold uppercase tracking-wider">Total Amount</div>
-                    <div class="font-extrabold text-xl text-gray-900 leading-none">₹{{ cart_total }}</div>
+                    <div class="font-extrabold text-xl text-gray-900 leading-none">₹{{ cart_total|floatformat:2 }}</div>
                 </div>
                 <a href="{% url 'checkout' %}" class="bg-orange-500 hover:bg-orange-600 text-gray-900 font-bold uppercase tracking-wider px-6 py-3 rounded-xl shadow-sm text-decoration-none">Place Order ➔</a>
             </div>
