@@ -1,74 +1,272 @@
-import csv
-import json
-import random
-import os
 import base64
+import csv
 import difflib
+import json
+import os
+import re
+import secrets
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
-from decimal import Decimal
 
-import qrcode
 import barcode
+import qrcode
 import requests
 from barcode.writer import ImageWriter
+from xhtml2pdf import pisa
 
-from django.urls import reverse
-from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth import logout, login
-from django.contrib import messages
-from django.http import JsonResponse, HttpResponse
-from django.contrib.auth.decorators import login_required, user_passes_test, permission_required
-from django.views.decorators.http import require_POST
-from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.cache import never_cache
-from django.contrib.admin.views.decorators import staff_member_required
-from django.db.models import Avg, F, ExpressionWrapper, FloatField, Sum, Count, Q
-from django.core.paginator import Paginator
-from django.utils import timezone
-from django.utils.http import urlencode
-from django.template.loader import get_template
 from django.conf import settings
+from django.contrib import messages
+from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth import login, logout
+from django.contrib.auth.decorators import login_required, permission_required, user_passes_test
 from django.contrib.auth.models import User
-from django.contrib.sessions.models import Session
+from django.contrib.auth.password_validation import validate_password
 from django.contrib.postgres.search import TrigramSimilarity
-from django.db import connection
-
-# Celery Tasks
-from .tasks import (
-    test_background_task,
-    send_brevo_email_task,
-    send_brevo_whatsapp_task,
-)
-
-# REST Framework Imports
-from rest_framework.decorators import api_view, authentication_classes, permission_classes
-from rest_framework.response import Response
-from rest_framework import status
-from rest_framework.authentication import TokenAuthentication
-from rest_framework.permissions import IsAdminUser
+from django.contrib.sessions.models import Session
+from django.core.exceptions import ValidationError
+from django.core.paginator import Paginator
+from django.db import connection, transaction
+from django.db.models import Avg, Count, ExpressionWrapper, F, FloatField, Q, Sum
+from django.http import HttpResponse, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.template.loader import get_template
+from django.urls import reverse
+from django.utils import timezone
+from django.utils.html import escape
+from django.utils.http import url_has_allowed_host_and_scheme, urlencode
+from django.views.decorators.cache import never_cache
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 
 # Security & Rate Limiting
 from django_ratelimit.decorators import ratelimit
 
-# PDF Generation
-from xhtml2pdf import pisa
+# REST Framework Imports
+from rest_framework import status
+from rest_framework.authentication import TokenAuthentication
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
+from rest_framework.permissions import IsAdminUser
+from rest_framework.response import Response
+
+# Celery Tasks
+from .tasks import (
+    send_brevo_email_task,
+    send_brevo_whatsapp_task,
+    test_background_task,
+)
 
 # Local Imports (Models, Forms, Serializers)
+from .forms import CustomRegisterForm
 from .models import (
-    Product, Category, SubCategory, Coupon, Order, OrderItem, CustomerProfile,
-    Banner, Wishlist, ProductVariant, Address, WalletTransaction, StoreSetting,
-    Brand, Review, CustomerLedger, OTPVerification, ServiceablePincode, DeliveryBoy,
-    Expense, Supplier, SupplierLedger
+    Address,
+    Banner,
+    Brand,
+    Category,
+    Coupon,
+    CustomerLedger,
+    CustomerProfile,
+    DeliveryBoy,
+    Expense,
+    OTPVerification,
+    Order,
+    OrderItem,
+    Product,
+    ProductVariant,
+    Review,
+    ServiceablePincode,
+    StoreSetting,
+    SubCategory,
+    Supplier,
+    SupplierLedger,
+    WalletTransaction,
+    Wishlist,
 )
 from .serializers import OrderSerializer
-from .forms import CustomRegisterForm
+
+TWO_PLACES = Decimal('0.01')
+GST_DIVISOR = Decimal('1.18')
+OTP_EXPIRY_MINUTES = 10
+MAX_OTP_ATTEMPTS = 5
+
+
+# ==========================================
+# 🔧 INTERNAL HELPERS
+# ==========================================
+def _to_decimal(value, default=Decimal('0.00')):
+    if value is None or str(value).strip() == '':
+        return default
+    try:
+        return Decimal(str(value).strip()).quantize(TWO_PLACES)
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def _generate_otp(digits=6):
+    low = 10 ** (digits - 1)
+    high = (10 ** digits) - 1
+    return str(secrets.randbelow(high - low + 1) + low)
+
+
+def _safe_redirect_url(request, fallback='home'):
+    referer = request.META.get('HTTP_REFERER')
+    if referer and url_has_allowed_host_and_scheme(
+        url=referer,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return referer
+    return reverse(fallback)
+
+
+def _parse_cart_key(cart_key):
+    parts = str(cart_key).split('_')
+    product_id = int(parts[0]) if parts and parts[0].isdigit() else None
+    variant_id = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    return product_id, variant_id
+
+
+def _load_live_cart(request):
+    """
+    Rebuilds cart items using live Product / ProductVariant prices and stock from DB.
+    Automatically removes deleted products/variants and keeps session synced.
+    """
+    cart = request.session.get('cart', {})
+    if not isinstance(cart, dict):
+        cart = {}
+
+    product_ids = set()
+    variant_ids = set()
+    for key in cart.keys():
+        pid, vid = _parse_cart_key(key)
+        if pid:
+            product_ids.add(pid)
+        if vid:
+            variant_ids.add(vid)
+
+    products_map = Product.objects.in_bulk(product_ids)
+    variants_map = ProductVariant.objects.select_related('product').in_bulk(variant_ids)
+
+    items = []
+    subtotal = Decimal('0.00')
+    total_mrp = Decimal('0.00')
+    hidden_discount_total = Decimal('0.00')
+    total_qty = 0
+    cart_modified = False
+
+    for key, entry in list(cart.items()):
+        if not isinstance(entry, dict):
+            cart.pop(key, None)
+            cart_modified = True
+            continue
+
+        pid, vid = _parse_cart_key(key)
+        product = products_map.get(pid) if pid else None
+        if not product:
+            cart.pop(key, None)
+            cart_modified = True
+            continue
+
+        try:
+            qty = int(entry.get('quantity', 0))
+        except (ValueError, TypeError):
+            qty = 0
+        if qty < 1:
+            cart.pop(key, None)
+            cart_modified = True
+            continue
+
+        variant = None
+        if vid is not None:
+            variant = variants_map.get(vid)
+            if not variant or variant.product_id != product.id:
+                cart.pop(key, None)
+                cart_modified = True
+                continue
+            item_name = f"{product.name} ({variant.size_name})"
+            unit_price = _to_decimal(variant.price)
+            available_stock = variant.stock
+        else:
+            item_name = product.name
+            unit_price = _to_decimal(product.price)
+            available_stock = product.stock
+
+        # Keep session cached metadata in sync with DB
+        if (
+            entry.get('name') != item_name
+            or _to_decimal(entry.get('price')) != unit_price
+            or entry.get('quantity') != qty
+        ):
+            cart[key] = {'name': item_name, 'price': float(unit_price), 'quantity': qty}
+            cart_modified = True
+
+        line_total = (unit_price * qty).quantize(TWO_PLACES)
+        subtotal += line_total
+        total_qty += qty
+
+        if variant is None and product.mrp and _to_decimal(product.mrp) > unit_price:
+            total_mrp += (_to_decimal(product.mrp) * qty).quantize(TWO_PLACES)
+        else:
+            total_mrp += line_total
+
+        lmd = _to_decimal(getattr(product, 'last_moment_discount', 0))
+        if lmd > Decimal('0.00'):
+            # Never discount more than unit_price per item
+            effective_lmd = min(lmd, unit_price)
+            hidden_discount_total += (effective_lmd * qty).quantize(TWO_PLACES)
+
+        items.append({
+            'key': str(key),
+            'product': product,
+            'variant': variant,
+            'name': item_name,
+            'unit_price': unit_price,
+            'quantity': qty,
+            'total_price': line_total,
+            'available_stock': available_stock,
+        })
+
+    if cart_modified:
+        request.session['cart'] = cart
+        request.session.modified = True
+
+    return {
+        'cart': cart,
+        'items': items,
+        'subtotal': subtotal.quantize(TWO_PLACES),
+        'total_mrp': total_mrp.quantize(TWO_PLACES),
+        'hidden_discount_total': hidden_discount_total.quantize(TWO_PLACES),
+        'total_qty': total_qty,
+    }
+
+
+def _restore_order_stock(order):
+    """Restores product or variant stock when an order is cancelled."""
+    for oi in order.items.all():
+        match = re.match(r'^(.*)\s+\(([^()]+)\)$', oi.product_name.strip())
+        if match:
+            base_name, size_name = match.group(1).strip(), match.group(2).strip()
+            variant = (
+                ProductVariant.objects.select_for_update()
+                .filter(product__name__iexact=base_name, size_name__iexact=size_name)
+                .first()
+            )
+            if variant:
+                variant.stock = (variant.stock or 0) + oi.quantity
+                variant.save(update_fields=['stock'])
+                continue
+
+        product = Product.objects.select_for_update().filter(name__iexact=oi.product_name.strip()).first()
+        if product:
+            product.stock = (product.stock or 0) + oi.quantity
+            product.save(update_fields=['stock'])
 
 
 # ==========================================
 # 📧 HELPER FUNCTIONS (BREVO API + CELERY FALLBACK)
 # ==========================================
 def send_brevo_api_email(subject, message, to_email):
-    """Triggers Brevo email asynchronously via Celery, with sync fallback if Redis is down."""
+    """Triggers Brevo email asynchronously via Celery, with safe sync fallback if Redis is down."""
     if not to_email:
         return None
     try:
@@ -76,26 +274,35 @@ def send_brevo_api_email(subject, message, to_email):
         return 202
     except Exception as e:
         print(f"Celery unavailable, sending email synchronously: {e}")
-        return send_brevo_email_task(subject, message, to_email)
+        try:
+            return send_brevo_email_task(subject, message, to_email)
+        except Exception as sync_err:
+            print(f"Synchronous Brevo email error: {sync_err}")
+            return None
 
 
 def send_brevo_whatsapp(mobile_number, message_text):
-    """Triggers Brevo WhatsApp message asynchronously via Celery, with sync fallback."""
+    """Triggers Brevo WhatsApp message asynchronously via Celery, with safe sync fallback."""
     if not mobile_number:
         return None
     try:
         send_brevo_whatsapp_task.delay(mobile_number, message_text)
+        return 202
     except Exception as e:
         print(f"Celery unavailable, sending WhatsApp synchronously: {e}")
-        send_brevo_whatsapp_task(mobile_number, message_text)
+        try:
+            return send_brevo_whatsapp_task(mobile_number, message_text)
+        except Exception as sync_err:
+            print(f"Synchronous Brevo WhatsApp error: {sync_err}")
+            return None
 
 
 # ==========================================
 # 🏠 1. HOMEPAGE & CATALOG VIEWS
 # ==========================================
 def product_list(request):
-    categories = Category.objects.all()
-    brands = Brand.objects.all()
+    categories = Category.objects.all().order_by('name')
+    brands = Brand.objects.all().order_by('name')
     products = Product.objects.select_related('brand', 'category').prefetch_related('variants')
     banners = Banner.objects.filter(is_active=True).select_related('category').order_by('-id')
 
@@ -110,23 +317,29 @@ def product_list(request):
     min_price = request.GET.get('min_price')
     max_price = request.GET.get('max_price')
 
+    used_fuzzy_ranking = False
+
     if search_query:
         exact_matches = products.filter(
-            Q(name__icontains=search_query) | Q(category__name__icontains=search_query) |
-            Q(brand__name__icontains=search_query) | Q(description__icontains=search_query)
+            Q(name__icontains=search_query)
+            | Q(category__name__icontains=search_query)
+            | Q(brand__name__icontains=search_query)
+            | Q(description__icontains=search_query)
         ).distinct()
 
         if exact_matches.exists():
             products = exact_matches
         else:
-            # 🌟 PostgreSQL Trigram Search (Live) & Difflib (Local)
             if connection.vendor == 'postgresql':
-                products = products.annotate(
-                    similarity=TrigramSimilarity('name', search_query)
-                ).filter(similarity__gt=0.15).order_by('-similarity')
+                products = (
+                    products.annotate(similarity=TrigramSimilarity('name', search_query))
+                    .filter(similarity__gt=0.15)
+                    .order_by('-similarity')
+                )
+                used_fuzzy_ranking = True
             else:
                 all_product_names = Product.objects.values_list('name', flat=True)
-                closest_matches = difflib.get_close_matches(search_query, all_product_names, n=4, cutoff=0.4)
+                closest_matches = difflib.get_close_matches(search_query, all_product_names, n=8, cutoff=0.4)
                 if closest_matches:
                     products = products.filter(name__in=closest_matches)
                 else:
@@ -135,15 +348,15 @@ def product_list(request):
     active_category = active_brand = None
     if category_id:
         try:
-            products = products.filter(category_id=category_id)
             active_category = int(category_id)
+            products = products.filter(category_id=active_category)
         except ValueError:
             pass
 
     if brand_id:
         try:
-            products = products.filter(brand_id=brand_id)
             active_brand = int(brand_id)
+            products = products.filter(brand_id=active_brand)
         except ValueError:
             pass
 
@@ -151,7 +364,10 @@ def product_list(request):
         try:
             discount_val = float(discount)
             products = products.filter(mrp__isnull=False, mrp__gt=0).annotate(
-                calc_discount=ExpressionWrapper((F('mrp') - F('price')) * 100.0 / F('mrp'), output_field=FloatField())
+                calc_discount=ExpressionWrapper(
+                    (F('mrp') - F('price')) * 100.0 / F('mrp'),
+                    output_field=FloatField(),
+                )
             ).filter(calc_discount__gte=discount_val)
         except (ValueError, TypeError):
             pass
@@ -163,17 +379,17 @@ def product_list(request):
             pass
 
     if availability == 'in_stock':
-        products = products.filter(stock__gt=0)
+        products = products.filter(Q(stock__gt=0) | Q(variants__stock__gt=0))
 
     if min_price:
         try:
-            products = products.filter(price__gte=float(min_price))
-        except (ValueError, TypeError):
+            products = products.filter(price__gte=Decimal(min_price))
+        except (InvalidOperation, ValueError, TypeError):
             pass
     if max_price:
         try:
-            products = products.filter(price__lte=float(max_price))
-        except (ValueError, TypeError):
+            products = products.filter(price__lte=Decimal(max_price))
+        except (InvalidOperation, ValueError, TypeError):
             pass
 
     products = products.distinct()
@@ -181,7 +397,7 @@ def product_list(request):
         products = products.order_by('price')
     elif sort == 'high_to_low':
         products = products.order_by('-price')
-    else:
+    elif not used_fuzzy_ranking:
         products = products.order_by('-id')
 
     paginator = Paginator(products, 20)
@@ -189,54 +405,95 @@ def product_list(request):
     page_obj = paginator.get_page(page_number)
 
     params = request.GET.copy()
-    if 'page' in params:
-        params.pop('page')
+    params.pop('page', None)
     querystring = params.urlencode()
 
     context = {
-        'products': page_obj, 'categories': categories, 'brands': brands, 'banners': banners,
-        'active_category': active_category, 'active_brand': active_brand, 'search_query': search_query,
-        'current_sort': sort, 'active_discount': discount, 'active_rating': rating,
-        'active_availability': availability, 'min_price': min_price, 'max_price': max_price,
+        'products': page_obj,
+        'categories': categories,
+        'brands': brands,
+        'banners': banners,
+        'active_category': active_category,
+        'active_brand': active_brand,
+        'search_query': search_query,
+        'current_sort': sort,
+        'active_discount': discount,
+        'active_rating': rating,
+        'active_availability': availability,
+        'min_price': min_price,
+        'max_price': max_price,
         'querystring': querystring,
     }
     return render(request, 'products/product_list.html', context)
 
 
 def product_detail(request, product_id):
-    product = get_object_or_404(Product, id=product_id)
-    reviews = product.reviews.all().order_by('-created_at')
-    similar_products = Product.objects.filter(category=product.category).exclude(id=product.id)[:4] if product.category else Product.objects.none()
+    product = get_object_or_404(
+        Product.objects.select_related('brand', 'category').prefetch_related('variants', 'gallery_images'),
+        id=product_id,
+    )
 
     if request.method == 'POST':
         if not request.user.is_authenticated:
             return redirect('login')
-        rating = request.POST.get('rating')
-        comment = request.POST.get('comment')
+
+        raw_rating = request.POST.get('rating', '').strip()
+        comment = request.POST.get('comment', '').strip()
         review_image = request.FILES.get('review_image')
 
-        if rating:
-            Review.objects.create(product=product, user=request.user, rating=int(rating), comment=comment, image=review_image)
-            messages.success(request, "✅ Aapka review submit ho gaya!")
+        try:
+            rating_val = int(raw_rating)
+            if not (1 <= rating_val <= 5):
+                raise ValueError("Rating out of range")
+        except (ValueError, TypeError):
+            messages.error(request, "Kripya 1 se 5 ke beech valid star rating select karein.")
+            return redirect('product_detail', product_id=product.id)
+
+        Review.objects.create(
+            product=product,
+            user=request.user,
+            rating=rating_val,
+            comment=comment,
+            image=review_image,
+        )
+        messages.success(request, "✅ Aapka review submit ho gaya!")
         return redirect('product_detail', product_id=product.id)
 
-    avg_rating = round(sum(r.rating for r in reviews) / reviews.count(), 1) if reviews else 0
+    reviews = list(product.reviews.select_related('user').order_by('-created_at'))
+    review_count = len(reviews)
+    avg_rating = round(sum(r.rating for r in reviews) / review_count, 1) if review_count else 0
+
+    if product.category:
+        similar_products = (
+            Product.objects.filter(category=product.category)
+            .exclude(id=product.id)
+            .select_related('brand')
+            .prefetch_related('variants')[:4]
+        )
+    else:
+        similar_products = Product.objects.none()
+
     return render(request, 'products/product_detail.html', {
-        'product': product, 'reviews': reviews, 'similar_products': similar_products,
-        'avg_rating': avg_rating, 'review_count': reviews.count()
+        'product': product,
+        'reviews': reviews,
+        'similar_products': similar_products,
+        'avg_rating': avg_rating,
+        'review_count': review_count,
     })
 
 
 # ==========================================
 # 🛒 2. CART & CHECKOUT VIEWS
 # ==========================================
-@csrf_exempt
-@require_POST
-def add_to_cart(request, product_id):
-    """Handles both AJAX JSON requests (from product_detail.html) and standard HTML Form POSTs."""
+def _add_item_to_cart(request, product_id):
+    """Shared validated Add-to-Cart logic for HTML forms and JSON AJAX calls."""
     product = get_object_or_404(Product, id=product_id)
     cart = request.session.get('cart', {})
+    if not isinstance(cart, dict):
+        cart = {}
+
     is_json = 'application/json' in (request.content_type or '')
+    is_ajax = is_json or request.headers.get('X-Requested-With') == 'XMLHttpRequest'
 
     if is_json:
         try:
@@ -244,244 +501,269 @@ def add_to_cart(request, product_id):
         except (json.JSONDecodeError, ValueError, TypeError):
             data = {}
         variant_id = data.get('variant_id') or None
-        try:
-            qty = max(1, int(data.get('quantity', 1)))
-        except (ValueError, TypeError):
-            qty = 1
+        raw_qty = data.get('quantity', 1)
     else:
         variant_id = request.POST.get('variant_id') or None
-        try:
-            qty = max(1, int(request.POST.get('quantity', 1)))
-        except (ValueError, TypeError):
-            qty = 1
+        raw_qty = request.POST.get('quantity', 1)
+
+    try:
+        qty = int(raw_qty)
+    except (ValueError, TypeError):
+        qty = 1
+    qty = max(1, min(qty, 99))
 
     if variant_id:
         variant = get_object_or_404(ProductVariant, id=variant_id, product=product)
-        cart_key = f"{product_id}_{variant.id}"
+        cart_key = f"{product.id}_{variant.id}"
         item_name = f"{product.name} ({variant.size_name})"
-        item_price = float(variant.price)
+        item_price = float(_to_decimal(variant.price))
+        available_stock = variant.stock or 0
     else:
-        cart_key = str(product_id)
+        cart_key = str(product.id)
         item_name = product.name
-        item_price = float(product.price)
+        item_price = float(_to_decimal(product.price))
+        available_stock = product.stock or 0
 
+    existing_qty = 0
     if cart_key in cart and isinstance(cart[cart_key], dict):
-        cart[cart_key]['quantity'] = int(cart[cart_key].get('quantity', 0)) + qty
-        cart[cart_key]['price'] = item_price
-        cart[cart_key]['name'] = item_name
-    else:
-        cart[cart_key] = {'name': item_name, 'price': item_price, 'quantity': qty}
+        try:
+            existing_qty = max(0, int(cart[cart_key].get('quantity', 0)))
+        except (ValueError, TypeError):
+            existing_qty = 0
 
+    new_qty = existing_qty + qty
+    if available_stock <= 0:
+        err_msg = f"'{item_name}' abhi out of stock hai."
+        if is_ajax:
+            return JsonResponse({'error': err_msg}, status=400)
+        messages.error(request, err_msg)
+        return redirect(_safe_redirect_url(request))
+
+    if new_qty > available_stock:
+        err_msg = f"'{item_name}' ke sirf {available_stock} units stock mein available hain."
+        if is_ajax:
+            return JsonResponse({'error': err_msg}, status=400)
+        messages.error(request, err_msg)
+        return redirect(_safe_redirect_url(request))
+
+    cart[cart_key] = {'name': item_name, 'price': item_price, 'quantity': new_qty}
     request.session['cart'] = cart
     request.session.modified = True
 
-    if is_json or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+    if is_ajax:
         return cart_summary_ajax(request)
 
     if request.POST.get('buy_now'):
         return redirect('checkout')
 
     messages.success(request, f"🛒 {item_name} cart mein add hua!")
-    return redirect(request.META.get('HTTP_REFERER', 'home'))
+    return redirect(_safe_redirect_url(request))
+
+
+@require_POST
+def add_to_cart(request, product_id):
+    return _add_item_to_cart(request, product_id)
 
 
 def cart_detail(request):
-    cart = request.session.get('cart', {})
-    cart_items = []
-    cart_total = 0
-    cart_modified = False
-
-    product_ids = []
-    for pid in cart.keys():
-        raw_id = str(pid).split('_')[0]
-        if raw_id.isdigit():
-            product_ids.append(int(raw_id))
-    products_map = Product.objects.in_bulk(product_ids)
-
-    for pid, item in list(cart.items()):
-        if isinstance(item, dict) and 'price' in item and 'quantity' in item:
-            try:
-                product_id = int(str(pid).split('_')[0])
-                product = products_map.get(product_id)
-                if not product:
-                    cart.pop(pid, None)
-                    cart_modified = True
-                    continue
-
-                total_price = item['price'] * item['quantity']
-                cart_total += total_price
-                cart_items.append({
-                    'key': str(pid), 'product': product, 'name': item['name'],
-                    'unit_price': item['price'], 'quantity': item['quantity'], 'total_price': total_price
-                })
-            except ValueError:
-                cart.pop(pid, None)
-                cart_modified = True
-        else:
-            cart.pop(pid, None)
-            cart_modified = True
-
-    if cart_modified:
-        request.session['cart'] = cart
-        request.session.modified = True
-
-    return render(request, 'products/cart_detail.html', {'cart_items': cart_items, 'cart_total': cart_total})
+    cart_data = _load_live_cart(request)
+    return render(request, 'products/cart_detail.html', {
+        'cart_items': cart_data['items'],
+        'cart_total': cart_data['subtotal'],
+    })
 
 
 def checkout_page(request):
-    cart = request.session.get('cart', {})
-    if not cart:
+    cart_data = _load_live_cart(request)
+    if not cart_data['items']:
         messages.warning(request, "Aapka cart khali hai!")
         return redirect('home')
 
-    subtotal = 0
-    total_mrp = 0
-    hidden_discount_total = 0
-    order_items_list = []
-    profile = None
+    subtotal = cart_data['subtotal']
+    total_mrp = cart_data['total_mrp']
+    hidden_discount_total = cart_data['hidden_discount_total']
+    cart_items = cart_data['items']
 
+    profile = None
     if request.user.is_authenticated:
         profile, _ = CustomerProfile.objects.get_or_create(user=request.user)
 
-    product_ids = []
-    for pid in cart.keys():
-        raw_id = str(pid).split('_')[0]
-        if raw_id.isdigit():
-            product_ids.append(int(raw_id))
-    products_map = Product.objects.in_bulk(product_ids)
+    regular_discount = max(Decimal('0.00'), (total_mrp - subtotal).quantize(TWO_PLACES))
+    payable_subtotal = max(Decimal('0.00'), (subtotal - hidden_discount_total).quantize(TWO_PLACES))
 
-    for pid, item in list(cart.items()):
-        if isinstance(item, dict) and 'price' in item:
-            item_qty = item['quantity']
-            item_price = float(item['price'])
-            subtotal += item_price * item_qty
-
-            raw_id = str(pid).split('_')[0]
-            product_id = int(raw_id) if raw_id.isdigit() else None
-            product = products_map.get(product_id)
-
-            if product:
-                if product.mrp:
-                    total_mrp += float(product.mrp) * item_qty
-                else:
-                    total_mrp += item_price * item_qty
-                if getattr(product, 'last_moment_discount', 0) > 0:
-                    hidden_discount_total += float(product.last_moment_discount) * item_qty
-            else:
-                total_mrp += item_price * item_qty
-                cart.pop(pid, None)
-
-            order_items_list.append(f"- {item['name']} (x{item_qty}) : ₹{item_price * item_qty}")
-
-    if len(cart) != len(product_ids):
-        request.session['cart'] = cart
-        request.session.modified = True
-
-    regular_discount = total_mrp - subtotal
-    payable_subtotal = subtotal - hidden_discount_total
-
-    if payable_subtotal < 500:
-        delivery_fee = 30
-    elif 500 <= payable_subtotal <= 699:
-        delivery_fee = 20
-    elif 700 <= payable_subtotal <= 999:
-        delivery_fee = 15
+    if payable_subtotal < Decimal('500.00'):
+        delivery_fee = Decimal('30.00')
+    elif payable_subtotal <= Decimal('699.00'):
+        delivery_fee = Decimal('20.00')
+    elif payable_subtotal <= Decimal('999.00'):
+        delivery_fee = Decimal('15.00')
     else:
-        delivery_fee = 0
+        delivery_fee = Decimal('0.00')
 
-    final_total = payable_subtotal + delivery_fee
-    total_savings = regular_discount + hidden_discount_total
+    final_total = (payable_subtotal + delivery_fee).quantize(TWO_PLACES)
+    total_savings = (regular_discount + hidden_discount_total).quantize(TWO_PLACES)
 
     if request.method == 'POST':
         address_id = request.POST.get('address_id')
         if address_id and request.user.is_authenticated:
             selected_address = get_object_or_404(Address, id=address_id, user=request.user)
-            name = selected_address.name
-            mobile = selected_address.mobile_number
-            address = f"{selected_address.full_address}, {selected_address.locality}, {selected_address.city}, {selected_address.state} - {selected_address.pincode}"
+            name = selected_address.name.strip()
+            mobile = selected_address.mobile_number.strip()
+            address = (
+                f"{selected_address.full_address}, {selected_address.locality}, "
+                f"{selected_address.city}, {selected_address.state} - {selected_address.pincode}"
+            )
         else:
-            name = request.POST.get('name')
-            mobile = request.POST.get('mobile_number')
-            address = request.POST.get('address')
+            name = (request.POST.get('name') or '').strip()
+            mobile = (request.POST.get('mobile_number') or '').strip()
+            address = (request.POST.get('address') or '').strip()
 
-        customer_email = request.user.email if request.user.is_authenticated and request.user.email else request.POST.get('email')
+        if not name or not mobile or not address:
+            messages.error(request, "Kripya apna Naam, Mobile Number aur Address sahi se bharein.")
+            return redirect('checkout')
 
-        promo_code = request.POST.get('promo_code', '').strip().upper()
+        customer_email = (
+            request.user.email
+            if request.user.is_authenticated and request.user.email
+            else (request.POST.get('email') or '').strip() or None
+        )
+
+        # Apply coupon against payable_subtotal (matches check_coupon_ajax)
+        promo_code = (request.POST.get('promo_code') or '').strip().upper()
         active_coupon = None
-        coupon_discount_applied = 0
+        coupon_discount_applied = Decimal('0.00')
 
         if promo_code:
             coupon = Coupon.objects.filter(code=promo_code, is_active=True).first()
             if coupon:
                 now = timezone.now()
-                if (not coupon.valid_from or now >= coupon.valid_from) and (not coupon.valid_to or now <= coupon.valid_to) and (final_total >= float(coupon.min_order_amount)):
-                    coupon_discount_applied = (final_total * float(coupon.discount_percentage)) / 100
-                    if coupon.max_discount_amount and coupon_discount_applied > float(coupon.max_discount_amount):
-                        coupon_discount_applied = float(coupon.max_discount_amount)
-                    final_total -= coupon_discount_applied
+                min_order_amt = _to_decimal(coupon.min_order_amount)
+                if (
+                    (not coupon.valid_from or now >= coupon.valid_from)
+                    and (not coupon.valid_to or now <= coupon.valid_to)
+                    and (payable_subtotal >= min_order_amt)
+                ):
+                    coupon_discount_applied = (
+                        (payable_subtotal * Decimal(coupon.discount_percentage)) / Decimal('100')
+                    ).quantize(TWO_PLACES)
+                    if coupon.max_discount_amount is not None:
+                        max_disc = _to_decimal(coupon.max_discount_amount)
+                        if coupon_discount_applied > max_disc:
+                            coupon_discount_applied = max_disc
+                    coupon_discount_applied = min(coupon_discount_applied, payable_subtotal)
+                    final_total = max(Decimal('0.00'), (final_total - coupon_discount_applied).quantize(TWO_PLACES))
                     active_coupon = coupon
 
-        use_wallet = request.POST.get('use_wallet')
-        wallet_deducted = 0.0
-        if use_wallet == 'on' and profile and float(profile.wallet_balance) > 0:
-            current_wallet = float(profile.wallet_balance)
-            if current_wallet >= final_total:
-                wallet_deducted = final_total
-                new_wallet_bal = current_wallet - final_total
-                final_total = 0.0
-            else:
-                wallet_deducted = current_wallet
-                final_total -= current_wallet
-                new_wallet_bal = 0.0
-            profile.wallet_balance = Decimal(f"{new_wallet_bal:.2f}")
-            profile.save()
+        use_wallet = request.POST.get('use_wallet') == 'on'
+        wallet_deducted = Decimal('0.00')
+        delivery_otp_code = _generate_otp(4)
 
-        delivery_otp_code = str(random.randint(1000, 9999))
+        try:
+            with transaction.atomic():
+                # 1. Lock and verify stock for every Product & ProductVariant
+                product_ids = sorted({item['product'].id for item in cart_items})
+                variant_ids = sorted({item['variant'].id for item in cart_items if item['variant']})
 
-        order = Order.objects.create(
-            user=request.user if request.user.is_authenticated else None,
-            customer_name=name,
-            mobile_number=mobile,
-            email=customer_email,
-            address=address,
-            total_amount=round(final_total, 2),
-            applied_coupon=active_coupon,
-            status='Pending',
-            delivery_otp=delivery_otp_code
-        )
+                locked_products = {
+                    p.id: p for p in Product.objects.select_for_update().filter(id__in=product_ids)
+                }
+                locked_variants = {
+                    v.id: v for v in ProductVariant.objects.select_for_update().filter(id__in=variant_ids)
+                }
 
-        CustomerLedger.objects.create(
-            customer_name=name,
-            mobile_number=mobile,
-            transaction_type='DEBIT',
-            amount=round(final_total, 2),
-            description=f"Auto-entry from Online Order #{order.id}"
-        )
+                for item in cart_items:
+                    qty = item['quantity']
+                    if item['variant']:
+                        v_obj = locked_variants.get(item['variant'].id)
+                        if not v_obj or (v_obj.stock or 0) < qty:
+                            avail = v_obj.stock if v_obj else 0
+                            raise ValueError(f"'{item['name']}' ke sirf {avail} units available hain.")
+                    else:
+                        p_obj = locked_products.get(item['product'].id)
+                        if not p_obj or (p_obj.stock or 0) < qty:
+                            avail = p_obj.stock if p_obj else 0
+                            raise ValueError(f"'{item['name']}' ke sirf {avail} units available hain.")
 
-        if wallet_deducted > 0:
-            WalletTransaction.objects.create(
-                user=request.user,
-                transaction_type='DEBIT',
-                amount=round(wallet_deducted, 2),
-                description=f"Used for Order #{order.id}"
-            )
+                # 2. Lock and deduct wallet balance atomically
+                if use_wallet and request.user.is_authenticated:
+                    locked_profile = CustomerProfile.objects.select_for_update().filter(user=request.user).first()
+                    if locked_profile and _to_decimal(locked_profile.wallet_balance) > Decimal('0.00'):
+                        current_wallet = _to_decimal(locked_profile.wallet_balance)
+                        if current_wallet >= final_total:
+                            wallet_deducted = final_total
+                            new_wallet_bal = (current_wallet - final_total).quantize(TWO_PLACES)
+                            final_total = Decimal('0.00')
+                        else:
+                            wallet_deducted = current_wallet
+                            final_total = (final_total - current_wallet).quantize(TWO_PLACES)
+                            new_wallet_bal = Decimal('0.00')
+                        locked_profile.wallet_balance = new_wallet_bal
+                        locked_profile.save(update_fields=['wallet_balance'])
 
-        for pid, item in cart.items():
-            if isinstance(item, dict):
-                OrderItem.objects.create(
-                    order=order,
-                    product_name=item['name'],
-                    price=item['price'],
-                    quantity=item['quantity']
+                payment_status = 'Paid' if final_total == Decimal('0.00') else 'Pending'
+
+                # 3. Create Order
+                order = Order.objects.create(
+                    user=request.user if request.user.is_authenticated else None,
+                    customer_name=name,
+                    mobile_number=mobile,
+                    email=customer_email,
+                    address=address,
+                    total_amount=final_total,
+                    applied_coupon=active_coupon,
+                    status='Pending',
+                    payment_status=payment_status,
+                    delivery_otp=delivery_otp_code,
                 )
-                # Deduct product stock safely
-                raw_id = str(pid).split('_')[0]
-                if raw_id.isdigit():
-                    prod = products_map.get(int(raw_id))
-                    if prod and prod.stock is not None:
-                        prod.stock = max(0, prod.stock - int(item['quantity']))
-                        prod.save(update_fields=['stock'])
 
+                # 4. Ledger entry only when a balance remains payable
+                if final_total > Decimal('0.00'):
+                    CustomerLedger.objects.create(
+                        customer_name=name,
+                        mobile_number=mobile,
+                        transaction_type='DEBIT',
+                        amount=final_total,
+                        description=f"Auto-entry from Online Order #{order.id}",
+                    )
+
+                if wallet_deducted > Decimal('0.00') and request.user.is_authenticated:
+                    WalletTransaction.objects.create(
+                        user=request.user,
+                        transaction_type='DEBIT',
+                        amount=wallet_deducted,
+                        description=f"Used for Order #{order.id}",
+                    )
+
+                # 5. Create OrderItems & deduct stock (variant stock OR product stock)
+                for item in cart_items:
+                    OrderItem.objects.create(
+                        order=order,
+                        product_name=item['name'],
+                        price=item['unit_price'],
+                        quantity=item['quantity'],
+                    )
+                    if item['variant']:
+                        v_obj = locked_variants[item['variant'].id]
+                        v_obj.stock = max(0, (v_obj.stock or 0) - item['quantity'])
+                        v_obj.save(update_fields=['stock'])
+                    else:
+                        p_obj = locked_products[item['product'].id]
+                        p_obj.stock = max(0, (p_obj.stock or 0) - item['quantity'])
+                        p_obj.save(update_fields=['stock'])
+
+        except ValueError as stock_err:
+            messages.error(request, str(stock_err))
+            return redirect('cart_detail')
+
+        # Clear cart immediately after DB transaction commits
+        request.session['cart'] = {}
+        request.session['last_order_id'] = order.id
+        request.session.modified = True
+
+        # Send WhatsApp & Email notifications outside DB transaction (never crashes checkout)
+        order_items_list = [
+            f"- {item['name']} (x{item['quantity']}) : ₹{item['total_price']}" for item in cart_items
+        ]
         items_str = "\n".join(order_items_list)
         coupon_text = f"\n*Coupon Discount:* ₹{coupon_discount_applied}" if coupon_discount_applied > 0 else ""
         wa_text = (
@@ -502,10 +784,11 @@ def checkout_page(request):
         send_brevo_whatsapp(mobile, customer_wa_msg)
 
         if customer_email:
+            safe_name = escape(name)
             email_html = f"""
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
                 <h2 style="color: #002D62; margin-top: 0;">Order Confirmation #{order.id}</h2>
-                <p>Hello <strong>{name}</strong>,</p>
+                <p>Hello <strong>{safe_name}</strong>,</p>
                 <p>Aapka order successfully receive ho gaya hai aur is waqt packing mein hai!</p>
                 <div style="background: #f8fafc; padding: 15px; border-radius: 6px; margin: 20px 0; border-left: 4px solid #D4AF37;">
                     <p style="margin: 0; font-size: 14px; color: #64748B;">YOUR SECRET DELIVERY OTP</p>
@@ -517,26 +800,25 @@ def checkout_page(request):
             </div>"""
             send_brevo_api_email(f"Order Confirmation & Delivery OTP - Order #{order.id}", email_html, customer_email)
 
-        request.session['cart'] = {}
-        request.session['last_order_id'] = order.id
-        request.session.modified = True
         return render(request, 'products/order_success.html', {'order': order, 'whatsapp_url': whatsapp_url})
 
     saved_addresses = Address.objects.filter(user=request.user) if request.user.is_authenticated else []
     return render(request, 'products/checkout.html', {
-        'cart_total': subtotal, 'total_mrp': total_mrp, 'regular_discount': regular_discount,
-        'hidden_discount_total': hidden_discount_total, 'delivery_fee': delivery_fee,
-        'final_total': final_total, 'total_savings': total_savings,
-        'saved_addresses': saved_addresses, 'profile': profile,
+        'cart_total': subtotal,
+        'total_mrp': total_mrp,
+        'regular_discount': regular_discount,
+        'hidden_discount_total': hidden_discount_total,
+        'delivery_fee': delivery_fee,
+        'final_total': final_total,
+        'total_savings': total_savings,
+        'saved_addresses': saved_addresses,
+        'profile': profile,
     })
 
 
 def check_coupon_ajax(request):
     code = request.GET.get('code', '').strip().upper()
-    try:
-        cart_total = float(request.GET.get('cart_total', 0))
-    except ValueError:
-        cart_total = 0
+    cart_total = _to_decimal(request.GET.get('cart_total', 0))
 
     if not code:
         return JsonResponse({'status': 'not_found', 'message': 'Please enter a coupon code.'})
@@ -549,24 +831,30 @@ def check_coupon_ajax(request):
         return JsonResponse({'status': 'error', 'message': 'Coupon is not yet active.'})
     if coupon.valid_to and now > coupon.valid_to:
         return JsonResponse({'status': 'error', 'message': 'Coupon has expired.'})
-    if cart_total < float(coupon.min_order_amount):
-        return JsonResponse({'status': 'error', 'message': f'Min. order amount of ₹{coupon.min_order_amount} required.'})
 
-    discount_amount = (cart_total * float(coupon.discount_percentage)) / 100
-    if coupon.max_discount_amount and discount_amount > float(coupon.max_discount_amount):
-        discount_amount = float(coupon.max_discount_amount)
+    min_order = _to_decimal(coupon.min_order_amount)
+    if cart_total < min_order:
+        return JsonResponse({'status': 'error', 'message': f'Min. order amount of ₹{min_order} required.'})
+
+    discount_amount = ((cart_total * Decimal(coupon.discount_percentage)) / Decimal('100')).quantize(TWO_PLACES)
+    if coupon.max_discount_amount is not None:
+        max_disc = _to_decimal(coupon.max_discount_amount)
+        if discount_amount > max_disc:
+            discount_amount = max_disc
+    discount_amount = min(discount_amount, cart_total)
 
     return JsonResponse({
         'status': 'found',
         'discount_percentage': coupon.discount_percentage,
-        'discount_amount': discount_amount,
-        'message': f'Coupon {code} applied successfully!'
+        'discount_amount': float(discount_amount),
+        'message': f'Coupon {code} applied successfully!',
     })
 
 
 # ==========================================
 # 🔐 3. AUTHENTICATION & OTP LOGIN VIEWS
 # ==========================================
+@ratelimit(key='ip', rate='10/m', block=True)
 def register_page(request):
     if request.method == 'POST':
         form = CustomRegisterForm(request.POST)
@@ -574,11 +862,12 @@ def register_page(request):
             user = form.save(commit=False)
             user.is_active = False
             user.save()
-            otp = str(random.randint(100000, 999999))
+            otp = _generate_otp(6)
             OTPVerification.objects.filter(user=user).delete()
             OTPVerification.objects.create(user=user, otp=otp)
             send_brevo_api_email('CGSmart - Account Verification OTP', f'Aapka OTP hai: {otp}', user.email)
             request.session['verify_user_id'] = user.id
+            request.session['verify_otp_attempts'] = 0
             messages.success(request, 'Account successfully ban gaya hai! Kripya OTP daalein.')
             return redirect('verify_otp')
     else:
@@ -586,24 +875,42 @@ def register_page(request):
     return render(request, 'registration/register.html', {'form': form})
 
 
+@ratelimit(key='ip', rate='10/m', block=True)
 def verify_otp(request):
     user_id = request.session.get('verify_user_id')
     if not user_id:
         return redirect('login')
     user = get_object_or_404(User, id=user_id)
+
     if request.method == 'POST':
+        attempts = request.session.get('verify_otp_attempts', 0)
+        if attempts >= MAX_OTP_ATTEMPTS:
+            OTPVerification.objects.filter(user=user).delete()
+            request.session.pop('verify_user_id', None)
+            request.session.pop('verify_otp_attempts', None)
+            messages.error(request, 'Bahut saare galat attempts! Kripya dobara register karein ya support se sampark karein.')
+            return redirect('login')
+
         entered_otp = request.POST.get('otp', '').strip()
-        otp_obj = OTPVerification.objects.filter(user=user, otp=entered_otp).last()
-        if otp_obj:
+        otp_obj = OTPVerification.objects.filter(user=user, is_verified=False).last()
+
+        if not otp_obj or (timezone.now() - otp_obj.created_at) > timedelta(minutes=OTP_EXPIRY_MINUTES):
+            messages.error(request, 'OTP expire ho gaya hai! Kripya naya OTP mangwayein.')
+            return redirect('login')
+
+        if entered_otp and secrets.compare_digest(entered_otp, otp_obj.otp):
             otp_obj.is_verified = True
-            otp_obj.save()
+            otp_obj.save(update_fields=['is_verified'])
             user.is_active = True
-            user.save()
-            del request.session['verify_user_id']
+            user.save(update_fields=['is_active'])
+            request.session.pop('verify_user_id', None)
+            request.session.pop('verify_otp_attempts', None)
             messages.success(request, 'Account verify ho gaya! Ab aap login kar sakte hain.')
             return redirect('login')
-        else:
-            messages.error(request, 'Galat OTP!')
+
+        request.session['verify_otp_attempts'] = attempts + 1
+        messages.error(request, 'Galat OTP!')
+
     return render(request, 'products/verify_otp.html', {'email': user.email})
 
 
@@ -612,21 +919,22 @@ def verify_otp(request):
 def login_request_view(request):
     if request.method == 'POST':
         email = request.POST.get('email', '').strip()
-        user = User.objects.filter(email__iexact=email).first()
+        user = User.objects.filter(email__iexact=email, is_active=True).first()
         if user:
-            otp = str(random.randint(100000, 999999))
+            otp = _generate_otp(6)
             request.session['login_otp'] = otp
+            request.session['login_otp_ts'] = timezone.now().timestamp()
             request.session['login_email'] = user.email
             request.session['login_otp_attempts'] = 0
 
             send_mail_subject = 'CGSmart Login OTP'
-            send_mail_msg = f'Aapka 6-digit login OTP yeh hai: {otp}. Yeh kuch hi samay ke liye valid hai.'
+            send_mail_msg = f'Aapka 6-digit login OTP yeh hai: {otp}. Yeh {OTP_EXPIRY_MINUTES} minutes ke liye valid hai.'
             send_brevo_api_email(send_mail_subject, send_mail_msg, user.email)
 
             messages.success(request, f"Aapke email {user.email} par 6-digit OTP bheja gaya hai.")
             return redirect('verify_otp_login')
         else:
-            messages.error(request, "Is email se koi account registered nahi hai!")
+            messages.error(request, "Is email se koi active account registered nahi hai!")
             return redirect('login_request')
     return render(request, 'registration/login_request.html')
 
@@ -640,22 +948,27 @@ def verify_otp_login_view(request):
     if request.method == 'POST':
         entered_otp = request.POST.get('otp', '').strip()
         saved_otp = request.session.get('login_otp')
+        otp_ts = request.session.get('login_otp_ts', 0)
         attempts = request.session.get('login_otp_attempts', 0)
 
-        if attempts >= 5:
-            request.session.pop('login_otp', None)
-            request.session.pop('login_email', None)
-            request.session.pop('login_otp_attempts', None)
+        if attempts >= MAX_OTP_ATTEMPTS:
+            for k in ('login_otp', 'login_otp_ts', 'login_email', 'login_otp_attempts'):
+                request.session.pop(k, None)
             messages.error(request, "Bahut saare galat attempts! Kripya naya OTP mangwayein.")
             return redirect('login_request')
 
-        if entered_otp and saved_otp and entered_otp == saved_otp:
-            user = User.objects.filter(email__iexact=email).first()
+        if (timezone.now().timestamp() - otp_ts) > (OTP_EXPIRY_MINUTES * 60):
+            for k in ('login_otp', 'login_otp_ts', 'login_email', 'login_otp_attempts'):
+                request.session.pop(k, None)
+            messages.error(request, "OTP expire ho gaya hai! Kripya naya OTP mangwayein.")
+            return redirect('login_request')
+
+        if entered_otp and saved_otp and secrets.compare_digest(entered_otp, saved_otp):
+            user = User.objects.filter(email__iexact=email, is_active=True).first()
             if user:
                 login(request, user)
-                request.session.pop('login_otp', None)
-                request.session.pop('login_email', None)
-                request.session.pop('login_otp_attempts', None)
+                for k in ('login_otp', 'login_otp_ts', 'login_email', 'login_otp_attempts'):
+                    request.session.pop(k, None)
                 messages.success(request, "Successfully logged in!")
                 return redirect('home')
         else:
@@ -672,45 +985,68 @@ def forgot_password(request):
         user = User.objects.filter(email__iexact=email).first()
         success_msg = "Agar aapka account is email se bana hai, toh OTP aur Username bhej diya gaya hai."
 
+        # Set session email unconditionally to avoid leaking whether an email exists
+        request.session['reset_user_email'] = user.email if user else email
+        request.session['reset_otp_attempts'] = 0
+
         if user:
-            otp = str(random.randint(100000, 999999))
+            otp = _generate_otp(6)
             OTPVerification.objects.filter(user=user).delete()
             OTPVerification.objects.create(user=user, otp=otp, is_verified=False)
+            safe_display = escape(user.first_name or user.username)
+            safe_username = escape(user.username)
             email_html = f"""
             <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 10px;">
                 <h2 style="color: #0c0d12; margin-top: 0;">CGSMART Password Reset</h2>
-                <p>Namaste <strong>{user.first_name or user.username}</strong>,</p>
-                <p>Aapka Login Username: <strong style="color: #002D62;">{user.username}</strong></p>
+                <p>Namaste <strong>{safe_display}</strong>,</p>
+                <p>Aapka Login Username: <strong style="color: #002D62;">{safe_username}</strong></p>
                 <div style="background: #f8fafc; padding: 15px; border-radius: 8px; margin: 15px 0; border-left: 4px solid #D4AF37;">
-                    <p style="margin: 0; font-size: 12px; color: #64748B;">YOUR 6-DIGIT RESET OTP</p>
+                    <p style="margin: 0; font-size: 12px; color: #64748B;">YOUR 6-DIGIT RESET OTP (Valid for {OTP_EXPIRY_MINUTES} mins)</p>
                     <h1 style="margin: 5px 0 0 0; color: #0c0d12; letter-spacing: 6px;">{otp}</h1>
                 </div>
                 <p style="font-size: 12px; color: #64748B;">Yeh OTP kisi ke saath share na karein.</p>
             </div>
             """
             send_brevo_api_email('CGSmart - Password Reset OTP & Username', email_html, user.email)
-            request.session['reset_user_email'] = user.email
 
         messages.success(request, success_msg)
         return redirect('reset_verify_otp')
     return render(request, 'registration/forgot_password.html')
 
 
+@ratelimit(key='ip', rate='10/m', block=True)
 def reset_verify_otp(request):
     email = request.session.get('reset_user_email')
     if not email:
         return redirect('forgot_password')
+
     if request.method == 'POST':
+        attempts = request.session.get('reset_otp_attempts', 0)
+        if attempts >= MAX_OTP_ATTEMPTS:
+            request.session.pop('reset_user_email', None)
+            request.session.pop('reset_otp_attempts', None)
+            messages.error(request, 'Bahut saare galat attempts! Kripya naya OTP mangwayein.')
+            return redirect('forgot_password')
+
         user = User.objects.filter(email__iexact=email).first()
         entered_otp = request.POST.get('otp', '').strip()
-        otp_obj = OTPVerification.objects.filter(user=user, otp=entered_otp).last() if user else None
-        if otp_obj:
+        otp_obj = OTPVerification.objects.filter(user=user, is_verified=False).last() if user else None
+
+        if (
+            otp_obj
+            and (timezone.now() - otp_obj.created_at) <= timedelta(minutes=OTP_EXPIRY_MINUTES)
+            and entered_otp
+            and secrets.compare_digest(entered_otp, otp_obj.otp)
+        ):
             otp_obj.is_verified = True
-            otp_obj.save()
+            otp_obj.save(update_fields=['is_verified'])
             request.session['can_reset_password'] = True
+            request.session.pop('reset_otp_attempts', None)
             return redirect('set_new_password')
-        else:
-            messages.error(request, 'Galat OTP! Kripya dobara check karein.')
+
+        request.session['reset_otp_attempts'] = attempts + 1
+        messages.error(request, 'Galat ya expired OTP! Kripya dobara check karein.')
+
     return render(request, 'registration/verify_otp.html', {'email': email})
 
 
@@ -719,20 +1055,32 @@ def set_new_password(request):
         return redirect('forgot_password')
     email = request.session.get('reset_user_email')
     user = User.objects.filter(email__iexact=email).first()
+    if not user:
+        return redirect('forgot_password')
+
     if request.method == 'POST':
-        pwd = request.POST.get('password')
-        if pwd != request.POST.get('confirm_password'):
+        pwd = request.POST.get('password') or ''
+        confirm_pwd = request.POST.get('confirm_password') or ''
+        if not pwd.strip():
+            messages.error(request, 'Password khali nahi ho sakta!')
+        elif pwd != confirm_pwd:
             messages.error(request, 'Dono passwords match nahi kar rahe hain!')
         else:
-            if user:
-                user.set_password(pwd)
-                user.save()
-                OTPVerification.objects.filter(user=user).delete()
+            try:
+                validate_password(pwd, user=user)
+            except ValidationError as exc:
+                for err in exc.messages:
+                    messages.error(request, err)
+                return render(request, 'registration/reset_password.html', {'username': user.username})
+
+            user.set_password(pwd)
+            user.save()
+            OTPVerification.objects.filter(user=user).delete()
             request.session.pop('reset_user_email', None)
             request.session.pop('can_reset_password', None)
             messages.success(request, '✅ Password successfully badal diya gaya hai! Ab aap login kar sakte hain.')
             return redirect('login')
-    return render(request, 'registration/reset_password.html', {'username': user.username if user else ''})
+    return render(request, 'registration/reset_password.html', {'username': user.username})
 
 
 @never_cache
@@ -743,11 +1091,11 @@ def profile_page(request):
     if request.method == 'POST':
         action = request.POST.get('action')
         if action == 'update_profile':
-            request.user.first_name = request.POST.get('first_name', '')
-            request.user.last_name = request.POST.get('last_name', '')
-            request.user.email = request.POST.get('email', '')
-            request.user.save()
-            profile.mobile_number = request.POST.get('mobile_number', '')
+            request.user.first_name = request.POST.get('first_name', '').strip()
+            request.user.last_name = request.POST.get('last_name', '').strip()
+            request.user.email = request.POST.get('email', '').strip()
+            request.user.save(update_fields=['first_name', 'last_name', 'email'])
+            profile.mobile_number = request.POST.get('mobile_number', '').strip()
             if 'profile_photo' in request.FILES:
                 profile.profile_photo = request.FILES['profile_photo']
             profile.save()
@@ -755,14 +1103,14 @@ def profile_page(request):
         elif action == 'add_address':
             Address.objects.create(
                 user=request.user,
-                name=request.POST.get('name'),
-                mobile_number=request.POST.get('mobile'),
-                pincode=request.POST.get('pincode'),
-                locality=request.POST.get('locality'),
-                full_address=request.POST.get('full_address'),
-                city=request.POST.get('city'),
-                state=request.POST.get('state'),
-                address_type=request.POST.get('address_type', 'Home')
+                name=(request.POST.get('name') or '').strip(),
+                mobile_number=(request.POST.get('mobile') or '').strip(),
+                pincode=(request.POST.get('pincode') or '').strip(),
+                locality=(request.POST.get('locality') or '').strip(),
+                full_address=(request.POST.get('full_address') or '').strip(),
+                city=(request.POST.get('city') or '').strip(),
+                state=(request.POST.get('state') or '').strip(),
+                address_type=request.POST.get('address_type', 'Home'),
             )
             messages.success(request, "✅ New address added!")
         return redirect('profile')
@@ -771,7 +1119,7 @@ def profile_page(request):
         'profile': profile,
         'orders': Order.objects.filter(user=request.user).order_by('-created_at'),
         'addresses': Address.objects.filter(user=request.user),
-        'transactions': WalletTransaction.objects.filter(user=request.user).order_by('-created_at')
+        'transactions': WalletTransaction.objects.filter(user=request.user).order_by('-created_at'),
     })
 
 
@@ -795,44 +1143,18 @@ def custom_logout(request):
 # 🛒 4. AJAX CART & WISHLIST FUNCTIONS
 # ==========================================
 def cart_summary_ajax(request):
-    cart = request.session.get('cart', {})
-    items = sum(item['quantity'] for item in cart.values() if isinstance(item, dict) and 'quantity' in item)
-    total = sum(float(item['price']) * int(item['quantity']) for item in cart.values() if isinstance(item, dict) and 'price' in item)
-    return JsonResponse({'items': items, 'total': total})
+    cart_data = _load_live_cart(request)
+    return JsonResponse({
+        'items': cart_data['total_qty'],
+        'total': float(cart_data['subtotal']),
+    })
 
 
 @csrf_exempt
 def add_to_cart_ajax(request, product_id):
-    if request.method == 'POST':
-        product = get_object_or_404(Product, id=product_id)
-        cart = request.session.get('cart', {})
-        try:
-            data = json.loads(request.body)
-            qty = int(data.get('quantity', 1))
-            variant_id = data.get('variant_id')
-        except (json.JSONDecodeError, ValueError, TypeError):
-            qty = 1
-            variant_id = None
-
-        if variant_id:
-            variant = get_object_or_404(ProductVariant, id=variant_id, product=product)
-            cart_key = f"{product_id}_{variant_id}"
-            item_name = f"{product.name} ({variant.size_name})"
-            item_price = float(variant.price)
-        else:
-            cart_key = str(product_id)
-            item_name = product.name
-            item_price = float(product.price)
-
-        if cart_key in cart:
-            cart[cart_key]['quantity'] += qty
-        else:
-            cart[cart_key] = {'name': item_name, 'price': item_price, 'quantity': qty}
-
-        request.session['cart'] = cart
-        request.session.modified = True
-        return cart_summary_ajax(request)
-    return JsonResponse({'error': 'Invalid request method'}, status=405)
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Invalid request method'}, status=405)
+    return _add_item_to_cart(request, product_id)
 
 
 @csrf_exempt
@@ -850,12 +1172,25 @@ def remove_from_cart_ajax(request, cart_key):
 @require_POST
 def update_cart_item(request, item_key, action):
     cart = request.session.get('cart', {})
-    if item_key in cart:
+    if item_key in cart and isinstance(cart[item_key], dict):
         if action == 'increase':
-            cart[item_key]['quantity'] += 1
+            pid, vid = _parse_cart_key(item_key)
+            available_stock = 0
+            if vid:
+                v_obj = ProductVariant.objects.filter(id=vid, product_id=pid).first()
+                available_stock = v_obj.stock if v_obj else 0
+            elif pid:
+                p_obj = Product.objects.filter(id=pid).first()
+                available_stock = p_obj.stock if p_obj else 0
+
+            current_qty = int(cart[item_key].get('quantity', 0))
+            if current_qty + 1 > available_stock:
+                messages.warning(request, f"Sirf {available_stock} units stock mein available hain.")
+            else:
+                cart[item_key]['quantity'] = current_qty + 1
         elif action == 'decrease':
-            if cart[item_key]['quantity'] > 1:
-                cart[item_key]['quantity'] -= 1
+            if int(cart[item_key].get('quantity', 1)) > 1:
+                cart[item_key]['quantity'] = int(cart[item_key]['quantity']) - 1
         elif action == 'remove':
             cart.pop(item_key, None)
         request.session['cart'] = cart
@@ -867,12 +1202,16 @@ def update_cart_item(request, item_key, action):
 def add_to_wishlist(request, product_id):
     Wishlist.objects.get_or_create(user=request.user, product=get_object_or_404(Product, id=product_id))
     messages.success(request, "Added to Wishlist!")
-    return redirect('home')
+    return redirect(_safe_redirect_url(request))
 
 
 @login_required(login_url='/login/')
 def view_wishlist(request):
-    return render(request, 'products/wishlist.html', {'wishlist': Wishlist.objects.filter(user=request.user)})
+    return render(
+        request,
+        'products/wishlist.html',
+        {'wishlist': Wishlist.objects.filter(user=request.user).select_related('product', 'product__brand')},
+    )
 
 
 @login_required(login_url='/login/')
@@ -907,6 +1246,7 @@ def trigger_import(request):
     return render(request, 'products/import_trigger.html')
 
 
+@ratelimit(key='ip', rate='5/m', block=True)
 def contact_page(request):
     if request.method == 'POST':
         name = request.POST.get('name', '').strip()
@@ -917,10 +1257,10 @@ def contact_page(request):
         if name and email and subject and message:
             email_body = (
                 f"<h3>Naya Contact Form Message</h3>"
-                f"<p><strong>Name:</strong> {name}</p>"
-                f"<p><strong>Email:</strong> {email}</p>"
-                f"<p><strong>Subject:</strong> {subject}</p>"
-                f"<p><strong>Message:</strong><br>{message}</p>"
+                f"<p><strong>Name:</strong> {escape(name)}</p>"
+                f"<p><strong>Email:</strong> {escape(email)}</p>"
+                f"<p><strong>Subject:</strong> {escape(subject)}</p>"
+                f"<p><strong>Message:</strong><br>{escape(message).replace(chr(10), '<br>')}</p>"
             )
             send_brevo_api_email(f"Contact Form: {subject}", email_body, 'support@cgsmart.in')
             messages.success(request, "✅ Aapka message humein mil gaya hai! Hum jald hi aapse sampark karenge.")
@@ -931,22 +1271,37 @@ def contact_page(request):
 
 
 def download_invoice(request, order_id):
+    try:
+        oid_int = int(order_id)
+    except (ValueError, TypeError):
+        return redirect('home')
+
     if request.user.is_authenticated and (request.user.is_staff or request.user.is_superuser):
-        order = get_object_or_404(Order, id=order_id)
+        order = get_object_or_404(Order, id=oid_int)
     elif request.user.is_authenticated:
-        order = get_object_or_404(Order, id=order_id, user=request.user)
-    elif request.session.get('last_order_id') == int(order_id):
-        order = get_object_or_404(Order, id=order_id)
+        order = get_object_or_404(Order, id=oid_int, user=request.user)
+    elif request.session.get('last_order_id') == oid_int:
+        order = get_object_or_404(Order, id=oid_int)
     else:
         return redirect('login')
 
     items = list(OrderItem.objects.filter(order=order))
+    base_names = {item.product_name.split(' (')[0].strip() for item in items}
+    hsn_lookup = {}
+    if base_names:
+        q_filter = Q()
+        for bn in base_names:
+            q_filter |= Q(name__iexact=bn)
+        for p_name, p_hsn in Product.objects.filter(q_filter).values_list('name', 'hsn_code'):
+            hsn_lookup[p_name.strip().lower()] = p_hsn or '-'
+
     for item in items:
-        base_name = item.product_name.split(' (')[0].strip()
-        prod_obj = Product.objects.filter(name__iexact=base_name).first()
-        item.hsn_code = getattr(prod_obj, 'hsn_code', None) or '-'
+        base_name = item.product_name.split(' (')[0].strip().lower()
+        item.hsn_code = hsn_lookup.get(base_name, '-')
+
     store = StoreSetting.objects.first()
-    bill_no = f"#INV-2026-{order.id}"
+    invoice_year = order.created_at.year if order.created_at else timezone.now().year
+    bill_no = f"#INV-{invoice_year}-{order.id}"
 
     qr = qrcode.make(bill_no)
     qr_buffer = BytesIO()
@@ -958,74 +1313,102 @@ def download_invoice(request, order_id):
     bc.write(bc_buffer, options={'write_text': False})
     barcode_base64 = base64.b64encode(bc_buffer.getvalue()).decode("utf-8")
 
-    total_amt = float(order.total_amount)
-    subtotal = total_amt / 1.18
-    cgst = (total_amt - subtotal) / 2
-    sgst = cgst
+    total_amt = _to_decimal(order.total_amount)
+    subtotal = (total_amt / GST_DIVISOR).quantize(TWO_PLACES)
+    tax_amount = (total_amt - subtotal).quantize(TWO_PLACES)
+    cgst = (tax_amount / Decimal('2')).quantize(TWO_PLACES)
+    sgst = (tax_amount - cgst).quantize(TWO_PLACES)
 
     response = HttpResponse(content_type='application/pdf')
     response['Content-Disposition'] = f'attachment; filename="CGSmart_Bill_{order.id}.pdf"'
 
     context = {
-        'order': order, 'items': items,
+        'order': order,
+        'items': items,
         'company_name': store.store_name if store else 'Chachan General Store',
         'tagline': store.tagline if store else 'Premium Corporate Retail & Essentials',
         'gstin': store.gstin if store else '',
         'store_address': store.address if store else '',
         'store_phone': store.phone if store else '',
-        'bill_no': bill_no, 'customer_phone': order.mobile_number, 'customer_address': order.address,
-        'date': order.created_at, 'status': order.status,
-        'qr_code_base64': qr_base64, 'barcode_base64': barcode_base64,
-        'subtotal': subtotal, 'cgst': cgst, 'sgst': sgst,
+        'bill_no': bill_no,
+        'customer_phone': order.mobile_number,
+        'customer_address': order.address,
+        'date': order.created_at,
+        'status': order.status,
+        'qr_code_base64': qr_base64,
+        'barcode_base64': barcode_base64,
+        'subtotal': float(subtotal),
+        'cgst': float(cgst),
+        'sgst': float(sgst),
     }
     html = get_template('products/invoice_pdf.html').render(context)
     if pisa.CreatePDF(html, dest=response).err:
-        return HttpResponse('Error generating PDF')
+        return HttpResponse('Error generating PDF', status=500)
     return response
 
 
 @login_required(login_url='/login/')
 def cancel_order(request, order_id):
-    order = get_object_or_404(Order, id=order_id, user=request.user)
-    if order.status == 'Pending':
-        order.status = 'Cancelled'
-        order.save()
-
-        # 1. Reverse CustomerLedger DEBIT entry
-        CustomerLedger.objects.create(
-            customer_name=order.customer_name,
-            mobile_number=order.mobile_number,
-            transaction_type='CREDIT',
-            amount=order.total_amount,
-            description=f"Reversed on Cancellation of Order #{order.id}"
-        )
-
-        # 2. Refund Wallet Balance if wallet was used for this order
-        wallet_tx = WalletTransaction.objects.filter(
+    with transaction.atomic():
+        order = get_object_or_404(
+            Order.objects.select_for_update(),
+            id=order_id,
             user=request.user,
-            transaction_type='DEBIT',
-            description=f"Used for Order #{order.id}"
-        ).first()
-        if wallet_tx:
-            profile, _ = CustomerProfile.objects.get_or_create(user=request.user)
-            refund_amt = float(wallet_tx.amount)
-            new_bal = float(profile.wallet_balance) + refund_amt
-            profile.wallet_balance = Decimal(f"{new_bal:.2f}")
-            profile.save()
-            WalletTransaction.objects.create(
-                user=request.user,
+        )
+        if order.status != 'Pending':
+            messages.info(request, "Yeh order ab cancel nahi ho sakta.")
+            return redirect('profile')
+
+        order.status = 'Cancelled'
+        order.save(update_fields=['status'])
+
+        # 1. Restore product/variant stock
+        _restore_order_stock(order)
+
+        # 2. Reverse CustomerLedger DEBIT entry (if payable amount > 0)
+        if _to_decimal(order.total_amount) > Decimal('0.00'):
+            CustomerLedger.objects.create(
+                customer_name=order.customer_name,
+                mobile_number=order.mobile_number,
                 transaction_type='CREDIT',
-                amount=wallet_tx.amount,
-                description=f"Refund for Cancelled Order #{order.id}"
+                amount=order.total_amount,
+                description=f"Reversed on Cancellation of Order #{order.id}",
             )
 
-        messages.success(request, "Order Cancelled & balance updated.")
+        # 3. Refund Wallet Balance atomically (guarded against duplicate refunds)
+        refund_desc = f"Refund for Cancelled Order #{order.id}"
+        already_refunded = WalletTransaction.objects.filter(
+            user=request.user,
+            transaction_type='CREDIT',
+            description=refund_desc,
+        ).exists()
+
+        if not already_refunded:
+            wallet_tx = WalletTransaction.objects.filter(
+                user=request.user,
+                transaction_type='DEBIT',
+                description=f"Used for Order #{order.id}",
+            ).first()
+            if wallet_tx:
+                profile, _ = CustomerProfile.objects.select_for_update().get_or_create(user=request.user)
+                refund_amt = _to_decimal(wallet_tx.amount)
+                profile.wallet_balance = (_to_decimal(profile.wallet_balance) + refund_amt).quantize(TWO_PLACES)
+                profile.save(update_fields=['wallet_balance'])
+                WalletTransaction.objects.create(
+                    user=request.user,
+                    transaction_type='CREDIT',
+                    amount=refund_amt,
+                    description=refund_desc,
+                )
+
+    messages.success(request, "Order Cancelled, stock restored & balance updated.")
     return redirect('profile')
 
 
 @login_required(login_url='/login/')
 def delete_address(request, address_id):
     get_object_or_404(Address, id=address_id, user=request.user).delete()
+    messages.success(request, "Address delete ho gaya.")
     return redirect('profile')
 
 
@@ -1033,14 +1416,14 @@ def delete_address(request, address_id):
 def edit_address(request, address_id):
     address = get_object_or_404(Address, id=address_id, user=request.user)
     if request.method == 'POST':
-        address.name = request.POST.get('name', address.name)
-        address.mobile_number = request.POST.get('mobile', address.mobile_number)
-        address.pincode = request.POST.get('pincode', address.pincode)
-        address.locality = request.POST.get('locality', address.locality)
-        address.city = request.POST.get('city', address.city)
-        address.state = request.POST.get('state', address.state)
+        address.name = request.POST.get('name', address.name).strip()
+        address.mobile_number = request.POST.get('mobile', address.mobile_number).strip()
+        address.pincode = request.POST.get('pincode', address.pincode).strip()
+        address.locality = request.POST.get('locality', address.locality).strip()
+        address.city = request.POST.get('city', address.city).strip()
+        address.state = request.POST.get('state', address.state).strip()
         address.address_type = request.POST.get('address_type', address.address_type)
-        address.full_address = request.POST.get('full_address', address.full_address)
+        address.full_address = request.POST.get('full_address', address.full_address).strip()
         address.save()
         messages.success(request, "✅ Address successfully update ho gaya!")
         return redirect('profile')
@@ -1054,11 +1437,17 @@ def search_suggestions(api_request):
     query = api_request.GET.get('q', '').strip()
     results = []
     if query:
-        products = Product.objects.filter(Q(name__icontains=query) | Q(brand__name__icontains=query))[:6]
+        products = (
+            Product.objects.filter(Q(name__icontains=query) | Q(brand__name__icontains=query))
+            .select_related('brand')[:6]
+        )
         for p in products:
             results.append({
-                'id': p.id, 'name': p.name, 'price': float(p.price),
-                'url': f"/product/{p.id}/", 'image': p.image.url if p.image else ''
+                'id': p.id,
+                'name': p.name,
+                'price': float(p.price),
+                'url': reverse('product_detail', args=[p.id]),
+                'image': p.image.url if p.image else '',
             })
     return JsonResponse({'products': results})
 
@@ -1075,7 +1464,7 @@ def ai_assistant_chat(request):
 
             api_key = os.environ.get('GROQ_API_KEY')
             if not api_key:
-                return JsonResponse({'response': '🛑 Error: Render par GROQ_API_KEY set nahi hai.'})
+                return JsonResponse({'response': '🛑 Assistant abhi unavailable hai. Kripya WhatsApp par message karein!'})
 
             system_prompt = (
                 "Aapka naam 'CGSMART Assistant' hai. Aap 'Chachan General Store' (jise CGSMART bhi kehte hain) ke official customer support AI hain.\n"
@@ -1098,10 +1487,10 @@ def ai_assistant_chat(request):
                 "model": "openai/gpt-oss-120b",
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_message}
+                    {"role": "user", "content": user_message[:500]},
                 ],
                 "temperature": 0.3,
-                "max_tokens": 150
+                "max_tokens": 150,
             }
 
             response = requests.post(url, json=payload, headers=headers, timeout=10)
@@ -1120,61 +1509,70 @@ def ai_assistant_chat(request):
 # ==========================================
 @csrf_exempt
 @ratelimit(key='ip', rate='15/m', block=True)
-def check_delivery(request):
+def check_delivery_api(request):
+    """Unified delivery check endpoint (checks DB first, then fallback pincodes)."""
     if request.method == "POST":
         try:
             data = json.loads(request.body)
-            pincode = data.get('pincode', '').strip()
+            pincode = str(data.get("pincode", "")).strip()
             match = ServiceablePincode.objects.filter(pincode=pincode, is_serviceable=True).first()
             if match:
                 return JsonResponse({
-                    'available': True,
-                    'city': match.city_name,
-                    'branch': match.branch_name,
-                    'message': f"⚡ Fast delivery available in {match.city_name} via {match.branch_name}! Estimated delivery: {match.delivery_estimate}."
+                    "available": True,
+                    "city": match.city_name,
+                    "branch": match.branch_name,
+                    "message": f"⚡ Fast delivery available in {match.city_name} via {match.branch_name}! Estimated delivery: {match.delivery_estimate}.",
                 })
-            return JsonResponse({
-                'available': False,
-                'message': '❌ Sorry, delivery is not available for this pincode yet. We are expanding to new cities soon!'
-            })
+            valid_pincodes = ["335523", "335524", "335501"]
+            if pincode in valid_pincodes:
+                return JsonResponse({"available": True, "city": "Nohar", "message": "⚡ 10-Min delivery available!"})
+            return JsonResponse({"available": False, "message": "❌ Sorry, delivery is not available for this pincode yet. We are expanding to new cities soon!"})
         except Exception:
-            return JsonResponse({'available': False, 'message': 'Invalid request.'}, status=400)
-    return JsonResponse({'error': 'Invalid method'}, status=405)
+            return JsonResponse({"available": False, "message": "Invalid request."}, status=400)
+    return JsonResponse({"available": False, "message": "Method not allowed."}, status=405)
 
 
+@csrf_exempt
+@ratelimit(key='ip', rate='15/m', block=True)
+def check_delivery(request):
+    return check_delivery_api(request)
+
+
+@ratelimit(key='ip', rate='15/m', block=True)
 def track_order_page(request):
     order = None
     searched = False
     if request.method == 'GET' and ('order_id' in request.GET or 'mobile' in request.GET):
         searched = True
         order_id = request.GET.get('order_id', '').strip()
-        mobile = request.GET.get('mobile', '').strip()
+        mobile = re.sub(r'\D', '', request.GET.get('mobile', '').strip())
+        is_staff = request.user.is_authenticated and (request.user.is_staff or request.user.is_superuser)
+
+        # Require mobile verification for non-staff to protect customer PII
+        if not is_staff and (not order_id or len(mobile) < 10):
+            messages.warning(request, "Security ke liye Order ID aur 10-digit Mobile Number dono bharein.")
+            return render(request, 'products/track_order.html', {'order': None, 'searched': searched})
+
         query = Q()
         if order_id:
-            clean_id = (
-                order_id.upper()
-                .replace('#INV-2026-', '')
-                .replace('INV-2026-', '')
-                .replace('#ORD-', '')
-                .replace('ORD-', '')
-                .replace('#', '')
-                .strip()
-            )
+            clean_id = re.sub(r'^#?(INV-\d{4}-|ORD-)', '', order_id.upper()).lstrip('#').strip()
             if clean_id.isdigit():
                 query &= (Q(id=int(clean_id)) | Q(order_id__iexact=clean_id))
             else:
                 query &= Q(order_id__iexact=clean_id)
         if mobile:
-            query &= Q(mobile_number__icontains=mobile[-10:])
+            query &= Q(mobile_number__endswith=mobile[-10:])
         if order_id or mobile:
-            order = Order.objects.filter(query).order_by('-created_at').first()
+            order = Order.objects.select_related('delivery_boy').prefetch_related('items').filter(query).order_by('-created_at').first()
     return render(request, 'products/track_order.html', {'order': order, 'searched': searched})
 
 
 @login_required(login_url='/login/')
 def resend_delivery_otp(request, order_id):
     order = get_object_or_404(Order, id=order_id)
-    is_assigned_delivery_boy = hasattr(request.user, 'delivery_profile') and order.delivery_boy == request.user.delivery_profile
+    is_assigned_delivery_boy = (
+        hasattr(request.user, 'delivery_profile') and order.delivery_boy == request.user.delivery_profile
+    )
     if not request.user.is_staff and not is_assigned_delivery_boy:
         messages.error(request, "Aapko yeh action lene ki permission nahi hai.")
         return redirect('home')
@@ -1187,9 +1585,9 @@ def resend_delivery_otp(request, order_id):
             return redirect('erp_dashboard' if request.user.is_staff else 'delivery_boy_dashboard')
 
     if not order.delivery_otp:
-        order.delivery_otp = str(random.randint(1000, 9999))
+        order.delivery_otp = _generate_otp(4)
     order.last_otp_sent_at = timezone.now()
-    order.save()
+    order.save(update_fields=['delivery_otp', 'last_otp_sent_at'])
 
     otp_code = order.delivery_otp
     wa_msg = (
@@ -1201,7 +1599,14 @@ def resend_delivery_otp(request, order_id):
 
     customer_email = order.email or (order.user.email if order.user and order.user.email else None)
     if customer_email:
-        email_html = f"""<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;"><h3 style="color: #002D62; margin-top: 0;">Resend Delivery OTP - Order #{order.id}</h3><p>Hello <strong>{order.customer_name}</strong>,</p><div style="background: #f8fafc; padding: 15px; border-radius: 6px; margin: 20px 0; border-left: 4px solid #D4AF37;"><h1 style="margin: 5px 0 0 0; color: #002D62; letter-spacing: 5px;">{otp_code}</h1></div></div>"""
+        safe_name = escape(order.customer_name)
+        email_html = (
+            f'<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">'
+            f'<h3 style="color: #002D62; margin-top: 0;">Resend Delivery OTP - Order #{order.id}</h3>'
+            f'<p>Hello <strong>{safe_name}</strong>,</p>'
+            f'<div style="background: #f8fafc; padding: 15px; border-radius: 6px; margin: 20px 0; border-left: 4px solid #D4AF37;">'
+            f'<h1 style="margin: 5px 0 0 0; color: #002D62; letter-spacing: 5px;">{otp_code}</h1></div></div>'
+        )
         send_brevo_api_email(f"Resend Delivery OTP - Order #{order.id}", email_html, customer_email)
 
     messages.success(request, f"✅ Order #{order.id} ka OTP customer ke WhatsApp aur Email par dubara bhej diya gaya hai!")
@@ -1228,7 +1633,7 @@ def update_order_status_api(request, order_id):
         return Response({'error': 'Order nahi mila'}, status=status.HTTP_404_NOT_FOUND)
     if new_status := request.data.get('status'):
         order.status = new_status
-        order.save()
+        order.save(update_fields=['status'])
         return Response({'message': f'Updated to {new_status}'})
     return Response({'error': 'Invalid status'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1239,17 +1644,20 @@ def update_order_status_api(request, order_id):
 def sync_products_from_erp_api(request):
     if not isinstance(request.data, list):
         return Response({'error': 'Data list format me hona chahiye'}, status=status.HTTP_400_BAD_REQUEST)
+    synced = 0
     for item in request.data:
-        if sku := item.get('sku'):
+        if isinstance(item, dict) and (sku := (item.get('sku') or '').strip()):
             Product.objects.update_or_create(
                 sku=sku,
                 defaults={
-                    'name': item.get('name'),
+                    'name': (item.get('name') or sku).strip(),
                     'description': item.get('description', ''),
-                    'price': item.get('price', 0.00)
-                }
+                    'price': _to_decimal(item.get('price', 0)),
+                    'last_updated_by': request.user,
+                },
             )
-    return Response({'message': 'Product sync process successfully executed'})
+            synced += 1
+    return Response({'message': f'Product sync completed ({synced} items)'})
 
 
 @login_required(login_url='/login/')
@@ -1260,12 +1668,17 @@ def export_products_csv(request):
     response['Content-Disposition'] = 'attachment; filename="Bulk_Update.csv"'
     writer = csv.writer(response)
     writer.writerow(['ID', 'SKU', 'Name', 'Category_ID', 'Category_Name', 'MRP', 'Price', 'Stock'])
-    for p in Product.objects.all().order_by('id'):
+    qs = Product.objects.select_related('category').order_by('id').iterator(chunk_size=200)
+    for p in qs:
         writer.writerow([
-            p.id, p.sku or '', p.name,
+            p.id,
+            p.sku or '',
+            p.name,
             p.category.id if p.category else '',
             p.category.name if p.category else '',
-            p.mrp or '', p.price, p.stock
+            p.mrp or '',
+            p.price,
+            p.stock,
         ])
     return response
 
@@ -1275,52 +1688,56 @@ def import_products_csv(request):
     if not request.user.is_superuser:
         return redirect('home')
     if request.method == 'POST' and request.FILES.get('csv_file'):
-        reader = csv.DictReader(request.FILES['csv_file'].read().decode('utf-8-sig').splitlines())
+        try:
+            content = request.FILES['csv_file'].read().decode('utf-8-sig')
+        except UnicodeDecodeError:
+            messages.error(request, "CSV file UTF-8 format mein honi chahiye.")
+            return redirect('import_products')
+
+        reader = csv.DictReader(content.splitlines())
         updated = 0
+        errors = 0
         for row in reader:
-            p_id = (row.get('ID') or '').strip()
-            sku = (row.get('SKU') or '').strip()
-            name = (row.get('Name') or row.get('Product_Name') or '').strip()
-            price_val = row.get('Price')
-            mrp_val = row.get('MRP')
-            stock_val = row.get('Stock')
+            try:
+                p_id = (row.get('ID') or '').strip()
+                sku = (row.get('SKU') or '').strip()
+                name = (row.get('Name') or row.get('Product_Name') or '').strip()
+                price_val = row.get('Price')
+                mrp_val = row.get('MRP')
+                stock_val = row.get('Stock')
 
-            product = None
-            if p_id.isdigit():
-                product = Product.objects.filter(id=int(p_id)).first()
-            elif sku:
-                product = Product.objects.filter(sku=sku).first()
+                product = None
+                if p_id.isdigit():
+                    product = Product.objects.filter(id=int(p_id)).first()
+                elif sku:
+                    product = Product.objects.filter(sku=sku).first()
 
-            if product:
-                if name:
-                    product.name = name
-                if price_val not in (None, ''):
-                    try:
-                        product.price = float(price_val)
-                    except ValueError:
-                        pass
-                if mrp_val not in (None, ''):
-                    try:
-                        product.mrp = float(mrp_val)
-                    except ValueError:
-                        pass
-                if stock_val not in (None, ''):
-                    try:
+                if product:
+                    if name:
+                        product.name = name
+                    if price_val not in (None, ''):
+                        product.price = _to_decimal(price_val, product.price)
+                    if mrp_val not in (None, ''):
+                        product.mrp = _to_decimal(mrp_val, product.mrp)
+                    if stock_val not in (None, ''):
                         product.stock = int(float(stock_val))
-                    except ValueError:
-                        pass
-                product.save()
-                updated += 1
-            elif sku and name:
-                Product.objects.create(
-                    sku=sku,
-                    name=name,
-                    price=float(price_val) if price_val else 0,
-                    mrp=float(mrp_val) if mrp_val else None,
-                    stock=int(float(stock_val)) if stock_val else 0
-                )
-                updated += 1
-        messages.success(request, f"✅ Import Complete! {updated} products updated.")
+                    product.last_updated_by = request.user
+                    product.save()
+                    updated += 1
+                elif sku and name:
+                    Product.objects.create(
+                        sku=sku,
+                        name=name,
+                        price=_to_decimal(price_val, Decimal('0.00')),
+                        mrp=_to_decimal(mrp_val, None) if mrp_val not in (None, '') else None,
+                        stock=int(float(stock_val)) if stock_val not in (None, '') else 0,
+                        last_updated_by=request.user,
+                    )
+                    updated += 1
+            except Exception:
+                errors += 1
+
+        messages.success(request, f"✅ Import Complete! {updated} products updated. (Errors: {errors})")
         return redirect('import_products')
     return render(request, 'products/import_csv.html')
 
@@ -1331,12 +1748,16 @@ def erp_dashboard(request):
     total_sales = Order.objects.filter(status='Completed').aggregate(Sum('total_amount'))['total_amount__sum'] or 0
     pending_orders = Order.objects.filter(status='Pending').count()
     total_customers = User.objects.filter(is_staff=False).count()
-    recent_orders = Order.objects.all().order_by('-created_at')[:10]
-    low_stock_products = Product.objects.filter(stock__lte=5).order_by('stock')
+    recent_orders = Order.objects.select_related('delivery_boy').order_by('-created_at')[:10]
+    low_stock_products = Product.objects.filter(stock__lte=5).select_related('category', 'brand').order_by('stock')[:50]
 
     context = {
-        'total_orders': total_orders, 'total_sales': total_sales, 'pending_orders': pending_orders,
-        'total_customers': total_customers, 'recent_orders': recent_orders, 'low_stock_products': low_stock_products,
+        'total_orders': total_orders,
+        'total_sales': total_sales,
+        'pending_orders': pending_orders,
+        'total_customers': total_customers,
+        'recent_orders': recent_orders,
+        'low_stock_products': low_stock_products,
     }
     return render(request, 'erp/dashboard.html', context)
 
@@ -1344,76 +1765,101 @@ def erp_dashboard(request):
 @staff_member_required(login_url='/login/')
 def admin_confirm_payment(request, order_id):
     if request.method == "POST":
-        order = get_object_or_404(Order, id=order_id)
-        if order.payment_status == "Pending Admin Approval":
-            order.payment_status = "Paid & Confirmed"
-            order.save()
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update(), id=order_id)
+            if order.payment_status == "Pending Admin Approval":
+                order.payment_status = "Paid & Confirmed"
+                order.save(update_fields=['payment_status'])
 
-            CustomerLedger.objects.create(
-                customer_name=order.customer_name,
-                mobile_number=order.mobile_number,
-                transaction_type="CREDIT",
-                amount=order.total_amount,
-                description=f"Admin Verified Online QR Payment for Order #{order.id}"
-            )
-            messages.success(request, f"✅ Payment for Order #{order.id} Verified! Ledger Update ho gaya.")
-        else:
-            messages.error(request, "This order is not pending for approval.")
+                CustomerLedger.objects.create(
+                    customer_name=order.customer_name,
+                    mobile_number=order.mobile_number,
+                    transaction_type="CREDIT",
+                    amount=order.total_amount,
+                    description=f"Admin Verified Online QR Payment for Order #{order.id}",
+                )
+                messages.success(request, f"✅ Payment for Order #{order.id} Verified! Ledger Update ho gaya.")
+            else:
+                messages.error(request, "This order is not pending for approval.")
     return redirect('erp_dashboard')
 
 
 @staff_member_required(login_url='/login/')
 def erp_products(request):
     if request.method == 'POST':
-        product_ids = request.POST.getlist('product_ids[]')
-        for p_id in product_ids:
-            product = Product.objects.filter(id=p_id).first()
-            if product:
-                if new_name := request.POST.get(f'name_{p_id}'):
-                    product.name = new_name
+        raw_ids = [int(pid) for pid in request.POST.getlist('product_ids[]') if str(pid).isdigit()]
+        if raw_ids:
+            products_map = Product.objects.in_bulk(raw_ids)
+            to_update = []
+            now = timezone.now()
+            for p_id in raw_ids:
+                product = products_map.get(p_id)
+                if not product:
+                    continue
+                changed = False
+                if new_name := (request.POST.get(f'name_{p_id}') or '').strip():
+                    if new_name != product.name:
+                        product.name = new_name
+                        changed = True
                 if (new_stock := request.POST.get(f'stock_{p_id}')) not in (None, ''):
                     try:
-                        product.stock = int(new_stock)
+                        stock_int = max(0, int(new_stock))
+                        if stock_int != product.stock:
+                            product.stock = stock_int
+                            changed = True
                     except ValueError:
                         pass
                 if (new_price := request.POST.get(f'price_{p_id}')) not in (None, ''):
-                    try:
-                        product.price = float(new_price)
-                    except ValueError:
-                        pass
-                product.save()
+                    price_dec = _to_decimal(new_price, None)
+                    if price_dec is not None and price_dec != product.price:
+                        product.price = price_dec
+                        changed = True
+                if changed:
+                    product.last_updated_by = request.user
+                    product.updated_at = now
+                    to_update.append(product)
+            if to_update:
+                Product.objects.bulk_update(
+                    to_update,
+                    ['name', 'stock', 'price', 'last_updated_by', 'updated_at'],
+                    batch_size=100,
+                )
+                messages.success(request, f"✅ {len(to_update)} products updated!")
         return redirect('erp_products')
-    return render(request, 'erp/products.html', {'products': Product.objects.all().order_by('-id')})
+
+    products = Product.objects.select_related('category', 'brand').order_by('-id')
+    return render(request, 'erp/products.html', {'products': products})
 
 
 @staff_member_required(login_url='/login/')
 def erp_add_product(request):
     if request.method == 'POST':
         Product.objects.create(
-            name=request.POST.get('name'),
-            price=request.POST.get('price'),
-            stock=request.POST.get('stock'),
+            name=(request.POST.get('name') or '').strip(),
+            price=_to_decimal(request.POST.get('price'), Decimal('0.00')),
+            stock=max(0, int(request.POST.get('stock') or 0)),
             description=request.POST.get('description', ''),
             hsn_code=request.POST.get('hsn_code', ''),
             category=Category.objects.filter(id=request.POST.get('category')).first(),
-            image=request.FILES.get('image')
+            image=request.FILES.get('image'),
+            last_updated_by=request.user,
         )
         return redirect('erp_products')
-    return render(request, 'erp/add_product.html', {'categories': Category.objects.all()})
+    return render(request, 'erp/add_product.html', {'categories': Category.objects.all().order_by('name')})
 
 
 @staff_member_required(login_url='/login/')
 def erp_pos_billing(request):
     return render(request, 'erp/pos.html', {
-        'products': Product.objects.all(),
-        'categories': Category.objects.all(),
-        'store_setting': StoreSetting.objects.first()
+        'products': Product.objects.select_related('category', 'brand').order_by('name'),
+        'categories': Category.objects.all().order_by('name'),
+        'store_setting': StoreSetting.objects.first(),
     })
 
 
 @staff_member_required(login_url='/login/')
 def erp_customer_ledger(request):
-    customers = User.objects.filter(is_staff=False)
+    customers = User.objects.filter(is_staff=False).order_by('username')
     selected_customer_id = request.GET.get('customer_id')
     selected_customer = None
     customer_orders = []
@@ -1432,7 +1878,7 @@ def erp_customer_ledger(request):
         'customers': customers,
         'selected_customer': selected_customer,
         'customer_orders': customer_orders,
-        'customer_mobile': customer_mobile
+        'customer_mobile': customer_mobile,
     })
 
 
@@ -1444,9 +1890,13 @@ def send_customer_khata_whatsapp(request, mobile):
         return redirect('erp_customer_ledger')
 
     customer_name = ledgers.first().customer_name
-    total_debit = sum(float(l.amount) for l in ledgers if l.transaction_type == 'DEBIT')
-    total_credit = sum(float(l.amount) for l in ledgers if l.transaction_type == 'CREDIT')
-    net_due = total_debit - total_credit
+    totals = ledgers.aggregate(
+        total_debit=Sum('amount', filter=Q(transaction_type='DEBIT')),
+        total_credit=Sum('amount', filter=Q(transaction_type='CREDIT')),
+    )
+    total_debit = _to_decimal(totals['total_debit'])
+    total_credit = _to_decimal(totals['total_credit'])
+    net_due = (total_debit - total_credit).quantize(TWO_PLACES)
 
     msg = (
         f"📊 *Khata Statement - Chachan General Store*\n\nNamaste {customer_name},\n"
@@ -1461,7 +1911,7 @@ def send_customer_khata_whatsapp(request, mobile):
 
 @staff_member_required(login_url='/login/')
 def erp_store_settings(request):
-    setting, created = StoreSetting.objects.get_or_create(pk=1)
+    setting, _ = StoreSetting.objects.get_or_create(pk=1)
     if request.method == 'POST':
         setting.store_name = request.POST.get('store_name', setting.store_name)
         setting.tagline = request.POST.get('tagline', setting.tagline)
@@ -1492,37 +1942,47 @@ def erp_barcode_lookup(request):
             'name': product.name,
             'price': float(product.price),
             'stock': product.stock,
-            'image': product.image.url if product.image else ''
+            'image': product.image.url if product.image else '',
         })
     return JsonResponse({'success': False, 'message': 'Product not found!'})
 
 
 @staff_member_required(login_url='/login/')
 def erp_gst_report(request):
-    orders = Order.objects.filter(status='Completed').order_by('-created_at')
-    total_taxable_sales = total_cgst = total_sgst = total_invoice_amount = 0
+    orders = Order.objects.filter(status='Completed').order_by('-created_at').iterator(chunk_size=200)
+    total_taxable_sales = Decimal('0.00')
+    total_cgst = Decimal('0.00')
+    total_sgst = Decimal('0.00')
+    total_invoice_amount = Decimal('0.00')
     report_data = []
+
     for order in orders:
-        amt = float(order.total_amount)
-        subtotal = round(amt / 1.18, 2)
-        tax_amount = round(amt - subtotal, 2)
-        cgst = round(tax_amount / 2, 2)
-        sgst = cgst
+        amt = _to_decimal(order.total_amount)
+        subtotal = (amt / GST_DIVISOR).quantize(TWO_PLACES)
+        tax_amount = (amt - subtotal).quantize(TWO_PLACES)
+        cgst = (tax_amount / Decimal('2')).quantize(TWO_PLACES)
+        sgst = (tax_amount - cgst).quantize(TWO_PLACES)
         total_taxable_sales += subtotal
         total_cgst += cgst
         total_sgst += sgst
         total_invoice_amount += amt
         report_data.append({
-            'order_id': order.id, 'date': order.created_at, 'customer': order.customer_name,
-            'mobile': order.mobile_number, 'subtotal': subtotal, 'cgst': cgst, 'sgst': sgst, 'total': amt
+            'order_id': order.id,
+            'date': order.created_at,
+            'customer': order.customer_name,
+            'mobile': order.mobile_number,
+            'subtotal': float(subtotal),
+            'cgst': float(cgst),
+            'sgst': float(sgst),
+            'total': float(amt),
         })
 
     context = {
         'report_data': report_data,
-        'total_taxable_sales': round(total_taxable_sales, 2),
-        'total_cgst': round(total_cgst, 2),
-        'total_sgst': round(total_sgst, 2),
-        'total_invoice_amount': round(total_invoice_amount, 2)
+        'total_taxable_sales': float(total_taxable_sales.quantize(TWO_PLACES)),
+        'total_cgst': float(total_cgst.quantize(TWO_PLACES)),
+        'total_sgst': float(total_sgst.quantize(TWO_PLACES)),
+        'total_invoice_amount': float(total_invoice_amount.quantize(TWO_PLACES)),
     }
     return render(request, 'erp/gst_report.html', context)
 
@@ -1532,8 +1992,8 @@ def erp_expenses(request):
     if request.method == 'POST':
         Expense.objects.create(
             category=request.POST.get('category'),
-            amount=request.POST.get('amount'),
-            description=request.POST.get('description')
+            amount=_to_decimal(request.POST.get('amount'), Decimal('0.00')),
+            description=(request.POST.get('description') or '').strip(),
         )
         messages.success(request, "✅ Kharcha (Expense) successfully add ho gaya!")
         return redirect('erp_expenses')
@@ -1548,7 +2008,7 @@ def erp_supplier_ledger(request):
     selected_supplier_id = request.GET.get('supplier_id')
     selected_supplier = None
     ledger_entries = []
-    total_credit = total_debit = net_balance = 0
+    total_credit = total_debit = net_balance = Decimal('0.00')
 
     if request.method == 'POST':
         action = request.POST.get('action', 'add_entry')
@@ -1566,24 +2026,33 @@ def erp_supplier_ledger(request):
             SupplierLedger.objects.create(
                 supplier=supplier_obj,
                 transaction_type=request.POST.get('transaction_type'),
-                amount=request.POST.get('amount'),
-                description=request.POST.get('description')
+                amount=_to_decimal(request.POST.get('amount'), Decimal('0.00')),
+                description=(request.POST.get('description') or '').strip(),
             )
             messages.success(request, f"✅ {supplier_obj.name} ke khate mein entry add ho gayi!")
             return redirect(f"{reverse('erp_supplier_ledger')}?supplier_id={supplier_obj.id}")
 
     if suppliers.exists():
-        selected_supplier = get_object_or_404(Supplier, id=selected_supplier_id) if selected_supplier_id else suppliers.first()
+        selected_supplier = (
+            get_object_or_404(Supplier, id=selected_supplier_id) if selected_supplier_id else suppliers.first()
+        )
         if selected_supplier:
             ledger_entries = selected_supplier.ledger_entries.all().order_by('-created_at')
-            total_credit = ledger_entries.filter(transaction_type='CREDIT').aggregate(Sum('amount'))['amount__sum'] or 0
-            total_debit = ledger_entries.filter(transaction_type='DEBIT').aggregate(Sum('amount'))['amount__sum'] or 0
-            net_balance = total_credit - total_debit
+            agg = ledger_entries.aggregate(
+                credit=Sum('amount', filter=Q(transaction_type='CREDIT')),
+                debit=Sum('amount', filter=Q(transaction_type='DEBIT')),
+            )
+            total_credit = _to_decimal(agg['credit'])
+            total_debit = _to_decimal(agg['debit'])
+            net_balance = (total_credit - total_debit).quantize(TWO_PLACES)
 
     return render(request, 'erp/supplier_ledger.html', {
-        'suppliers': suppliers, 'selected_supplier': selected_supplier,
-        'ledger_entries': ledger_entries, 'total_credit': total_credit,
-        'total_debit': total_debit, 'net_balance': net_balance
+        'suppliers': suppliers,
+        'selected_supplier': selected_supplier,
+        'ledger_entries': ledger_entries,
+        'total_credit': total_credit,
+        'total_debit': total_debit,
+        'net_balance': net_balance,
     })
 
 
@@ -1593,21 +2062,44 @@ def erp_update_order(request, order_id):
     delivery_boys = DeliveryBoy.objects.filter(is_active=True)
 
     if request.method == 'POST':
-        if new_status := request.POST.get('status'):
-            order.status = new_status
-        if delivery_boy_id := request.POST.get('delivery_boy'):
-            order.delivery_boy_id = delivery_boy_id
-        else:
-            order.delivery_boy = None
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update(), id=order_id)
+            old_status = order.status
 
-        order.courier_name = request.POST.get('courier_name', '').strip() or None
-        order.tracking_id = request.POST.get('tracking_id', '').strip() or None
-        order.tracking_url = request.POST.get('tracking_url', '').strip() or None
-        if new_payment_status := request.POST.get('payment_status'):
-            order.payment_status = new_payment_status
-        order.save()
+            if new_status := request.POST.get('status'):
+                order.status = new_status
+            if delivery_boy_id := request.POST.get('delivery_boy'):
+                order.delivery_boy = DeliveryBoy.objects.filter(id=delivery_boy_id).first()
+            else:
+                order.delivery_boy = None
 
-        update_msg = f"📦 *Order Status Update - CGSmart*\n\nDear {order.customer_name},\nAapke Order *#{order.id}* ka status update ho gaya hai:\n📌 *New Status:* {order.status}\n"
+            order.courier_name = request.POST.get('courier_name', '').strip() or None
+            order.tracking_id = request.POST.get('tracking_id', '').strip() or None
+            order.tracking_url = request.POST.get('tracking_url', '').strip() or None
+            if new_payment_status := request.POST.get('payment_status'):
+                order.payment_status = new_payment_status
+            order.save()
+
+            # If transitioning to Cancelled in ERP, restore stock & reverse ledger
+            if old_status != 'Cancelled' and order.status == 'Cancelled':
+                _restore_order_stock(order)
+                cancel_desc = f"Reversed on Cancellation of Order #{order.id}"
+                if (
+                    _to_decimal(order.total_amount) > Decimal('0.00')
+                    and not CustomerLedger.objects.filter(description=cancel_desc).exists()
+                ):
+                    CustomerLedger.objects.create(
+                        customer_name=order.customer_name,
+                        mobile_number=order.mobile_number,
+                        transaction_type='CREDIT',
+                        amount=order.total_amount,
+                        description=cancel_desc,
+                    )
+
+        update_msg = (
+            f"📦 *Order Status Update - CGSmart*\n\nDear {order.customer_name},\n"
+            f"Aapke Order *#{order.id}* ka status update ho gaya hai:\n📌 *New Status:* {order.status}\n"
+        )
         if order.tracking_id:
             update_msg += f"🚚 Courier: {order.courier_name}\nTracking ID: {order.tracking_id}\n"
         elif order.delivery_boy:
@@ -1619,8 +2111,8 @@ def erp_update_order(request, order_id):
         if customer_email:
             send_brevo_api_email(
                 f"Order Status Updated: #{order.id} - {order.status}",
-                f"<p>Dear {order.customer_name}, your order status is now: <strong>{order.status}</strong></p>",
-                customer_email
+                f"<p>Dear {escape(order.customer_name)}, your order status is now: <strong>{escape(order.status)}</strong></p>",
+                customer_email,
             )
 
         messages.success(request, f"✅ Order #ORD-{order.id} successfully update ho gaya!")
@@ -1631,8 +2123,9 @@ def erp_update_order(request, order_id):
 
 @staff_member_required(login_url='/login/')
 def export_ca_accounting_report(request):
+    current_year = timezone.now().year
     response = HttpResponse(content_type='text/csv')
-    response['Content-Disposition'] = 'attachment; filename="CGSmart_CA_Accounting_Report_2026.csv"'
+    response['Content-Disposition'] = f'attachment; filename="CGSmart_CA_Accounting_Report_{current_year}.csv"'
     writer = csv.writer(response)
 
     writer.writerow(['CHACHAN GENERAL STORE - CA ACCOUNTING & GST REPORT'])
@@ -1641,40 +2134,67 @@ def export_ca_accounting_report(request):
     writer.writerow(['--- SALES & GST SUMMARY ---'])
     writer.writerow(['Order ID', 'Date', 'Customer Name', 'Mobile', 'Total Amount (₹)', 'Taxable Value (Subtotal)', 'CGST (9%)', 'SGST (9%)', 'Status'])
 
-    completed_orders = Order.objects.filter(status='Completed').order_by('-created_at')
-    total_sales = total_taxable = total_cgst = total_sgst = 0
+    completed_orders = Order.objects.filter(status='Completed').order_by('-created_at').iterator(chunk_size=200)
+    total_sales = total_taxable = total_cgst = total_sgst = Decimal('0.00')
 
     for order in completed_orders:
-        amt = float(order.total_amount)
-        subtotal = round(amt / 1.18, 2)
-        tax_amount = round(amt - subtotal, 2)
-        cgst = round(tax_amount / 2, 2)
-        sgst = cgst
+        amt = _to_decimal(order.total_amount)
+        subtotal = (amt / GST_DIVISOR).quantize(TWO_PLACES)
+        tax_amount = (amt - subtotal).quantize(TWO_PLACES)
+        cgst = (tax_amount / Decimal('2')).quantize(TWO_PLACES)
+        sgst = (tax_amount - cgst).quantize(TWO_PLACES)
         total_sales += amt
         total_taxable += subtotal
         total_cgst += cgst
         total_sgst += sgst
-        writer.writerow([f"#ORD-{order.id}", order.created_at.strftime('%d-%m-%Y'), order.customer_name, order.mobile_number, amt, subtotal, cgst, sgst, order.status])
+        writer.writerow([
+            f"#ORD-{order.id}",
+            order.created_at.strftime('%d-%m-%Y'),
+            order.customer_name,
+            order.mobile_number,
+            amt,
+            subtotal,
+            cgst,
+            sgst,
+            order.status,
+        ])
 
-    writer.writerow(['TOTAL SALES', '', '', '', round(total_sales, 2), round(total_taxable, 2), round(total_cgst, 2), round(total_sgst, 2), ''])
+    writer.writerow([
+        'TOTAL SALES', '', '', '',
+        total_sales.quantize(TWO_PLACES),
+        total_taxable.quantize(TWO_PLACES),
+        total_cgst.quantize(TWO_PLACES),
+        total_sgst.quantize(TWO_PLACES),
+        '',
+    ])
     writer.writerow([])
     writer.writerow(['--- DUKAAN DAILY EXPENSES ---'])
     writer.writerow(['Date', 'Category', 'Description', 'Amount (₹)'])
 
-    expenses = Expense.objects.all().order_by('-date')
-    total_exp = sum(float(exp.amount) for exp in expenses)
-    for exp in expenses:
-        writer.writerow([exp.date.strftime('%d-%m-%Y'), exp.get_category_display() if hasattr(exp, 'get_category_display') else exp.category, exp.description, exp.amount])
-    writer.writerow(['TOTAL EXPENSES', '', '', round(total_exp, 2)])
+    total_exp = Decimal('0.00')
+    for exp in Expense.objects.all().order_by('-date').iterator(chunk_size=200):
+        exp_amt = _to_decimal(exp.amount)
+        total_exp += exp_amt
+        writer.writerow([
+            exp.date.strftime('%d-%m-%Y'),
+            exp.get_category_display() if hasattr(exp, 'get_category_display') else exp.category,
+            exp.description,
+            exp_amt,
+        ])
+    writer.writerow(['TOTAL EXPENSES', '', '', total_exp.quantize(TWO_PLACES)])
     writer.writerow([])
     writer.writerow(['--- SUPPLIER / WHOLESALER LEDGER ---'])
     writer.writerow(['Supplier Name', 'Company', 'Mobile', 'Transaction Type', 'Amount (₹)', 'Description', 'Date'])
 
-    for entry in SupplierLedger.objects.all().order_by('-created_at'):
+    for entry in SupplierLedger.objects.select_related('supplier').order_by('-created_at').iterator(chunk_size=200):
         writer.writerow([
-            entry.supplier.name, entry.supplier.company_name or 'N/A',
-            entry.supplier.mobile_number or 'N/A', entry.get_transaction_type_display(),
-            entry.amount, entry.description, entry.created_at.strftime('%d-%m-%Y %H:%M')
+            entry.supplier.name,
+            entry.supplier.company_name or 'N/A',
+            entry.supplier.mobile_number or 'N/A',
+            entry.get_transaction_type_display(),
+            entry.amount,
+            entry.description,
+            entry.created_at.strftime('%d-%m-%Y %H:%M'),
         ])
     return response
 
@@ -1695,36 +2215,46 @@ def delivery_boy_dashboard(request):
         entered_otp = request.POST.get('delivery_otp', '').strip()
         payment_collected = request.POST.get('payment_status', 'Pending')
 
-        order = get_object_or_404(Order, id=order_id, delivery_boy=delivery_boy)
-
-        if order.delivery_otp and order.delivery_otp != entered_otp:
-            messages.error(request, "❌ Galat Delivery OTP! Customer se sahi OTP puchein.")
-            return redirect('delivery_boy_dashboard')
-
-        order.status = 'Completed'
-
-        if payment_collected == 'Paid_QR':
-            order.payment_status = 'Pending Admin Approval'
-            wa_payment_text = "Online QR (Pending Admin Verification)"
-        elif payment_collected == 'Paid_Cash':
-            order.payment_status = 'Paid'
-            wa_payment_text = "Cash Received"
-            # Record Cash Receipt in Customer Ledger
-            CustomerLedger.objects.create(
-                customer_name=order.customer_name,
-                mobile_number=order.mobile_number,
-                transaction_type='CREDIT',
-                amount=order.total_amount,
-                description=f"Cash Received on Delivery for Order #{order.id}"
+        with transaction.atomic():
+            order = get_object_or_404(
+                Order.objects.select_for_update(),
+                id=order_id,
+                delivery_boy=delivery_boy,
             )
-        else:
-            order.payment_status = 'Pending'
-            wa_payment_text = "Payment Pending"
 
-        order.save()
+            if order.status in ('Completed', 'Cancelled'):
+                messages.warning(request, f"Order #ORD-{order.id} pehle hi {order.status} ho chuka hai.")
+                return redirect('delivery_boy_dashboard')
+
+            if order.delivery_otp and not secrets.compare_digest(order.delivery_otp, entered_otp):
+                messages.error(request, "❌ Galat Delivery OTP! Customer se sahi OTP puchein.")
+                return redirect('delivery_boy_dashboard')
+
+            order.status = 'Completed'
+
+            if payment_collected == 'Paid_QR':
+                order.payment_status = 'Pending Admin Approval'
+                wa_payment_text = "Online QR (Pending Admin Verification)"
+            elif payment_collected == 'Paid_Cash':
+                order.payment_status = 'Paid'
+                wa_payment_text = "Cash Received"
+                if _to_decimal(order.total_amount) > Decimal('0.00'):
+                    CustomerLedger.objects.create(
+                        customer_name=order.customer_name,
+                        mobile_number=order.mobile_number,
+                        transaction_type='CREDIT',
+                        amount=order.total_amount,
+                        description=f"Cash Received on Delivery for Order #{order.id}",
+                    )
+            else:
+                order.payment_status = 'Pending'
+                wa_payment_text = "Payment Pending"
+
+            order.save(update_fields=['status', 'payment_status'])
+
         send_brevo_whatsapp(
             order.mobile_number,
-            f"✅ Order #ORD-{order.id} successfully deliver ho gaya hai! Payment: {wa_payment_text}. Thank you for shopping with Chachan General Store!"
+            f"✅ Order #ORD-{order.id} successfully deliver ho gaya hai! Payment: {wa_payment_text}. Thank you for shopping with Chachan General Store!",
         )
         messages.success(request, f"🎉 Order #ORD-{order.id} Successfully Delivered & Payment Recorded!")
         return redirect('delivery_boy_dashboard')
@@ -1732,7 +2262,7 @@ def delivery_boy_dashboard(request):
     context = {
         'delivery_boy': delivery_boy,
         'pending_orders': Order.objects.filter(delivery_boy=delivery_boy).exclude(status__in=['Completed', 'Cancelled']).order_by('-created_at'),
-        'completed_orders': Order.objects.filter(delivery_boy=delivery_boy, status='Completed').order_by('-created_at')[:10]
+        'completed_orders': Order.objects.filter(delivery_boy=delivery_boy, status='Completed').order_by('-created_at')[:10],
     }
     return render(request, 'delivery/dashboard.html', context)
 
@@ -1747,31 +2277,6 @@ def terminate_all_sessions_view(request):
     return redirect('admin:index')
 
 
-@csrf_exempt
-@ratelimit(key='ip', rate='15/m', block=True)
-def check_delivery_api(request):
-    """Unified delivery check endpoint (checks DB first, then fallback pincodes)."""
-    if request.method == "POST":
-        try:
-            data = json.loads(request.body)
-            pincode = data.get("pincode", "").strip()
-            match = ServiceablePincode.objects.filter(pincode=pincode, is_serviceable=True).first()
-            if match:
-                return JsonResponse({
-                    "available": True,
-                    "city": match.city_name,
-                    "branch": match.branch_name,
-                    "message": f"⚡ Fast delivery available in {match.city_name} via {match.branch_name}! Estimated delivery: {match.delivery_estimate}."
-                })
-            valid_pincodes = ["335523", "335524", "335501"]
-            if pincode in valid_pincodes:
-                return JsonResponse({"available": True, "city": "Nohar", "message": "⚡ 10-Min delivery available!"})
-            return JsonResponse({"available": False, "message": "Delivery not available for this pincode yet."})
-        except Exception:
-            return JsonResponse({"available": False, "message": "Invalid request."})
-    return JsonResponse({"available": False, "message": "Method not allowed."})
-
-
 # ==========================================
 # 👷 11. SECURED STAFF OPERATOR & CLEANUP VIEWS
 # ==========================================
@@ -1783,9 +2288,9 @@ def _auto_assign_missing_brands():
     """Helper to auto-assign brands to products without a brand."""
     products_no_brand = Product.objects.filter(brand__isnull=True)
     brands = list(Brand.objects.all())
-    updated_count = 0
+    to_update = []
 
-    for product in products_no_brand:
+    for product in products_no_brand.iterator(chunk_size=200):
         if not product.name:
             continue
         first_word = product.name.strip().split()[0].lower()
@@ -1794,17 +2299,23 @@ def _auto_assign_missing_brands():
             b_name = brand.name.strip().lower()
             if not b_name:
                 continue
-            if b_name == first_word or product.name.lower().startswith(b_name) or (len(name_prefix) >= 3 and (b_name in name_prefix or name_prefix in b_name)):
+            if (
+                b_name == first_word
+                or product.name.lower().startswith(b_name)
+                or (len(name_prefix) >= 3 and (b_name in name_prefix or name_prefix in b_name))
+            ):
                 product.brand = brand
-                product.save(update_fields=['brand'])
-                updated_count += 1
+                to_update.append(product)
                 break
-    return updated_count
+
+    if to_update:
+        Product.objects.bulk_update(to_update, ['brand'], batch_size=100)
+    return len(to_update)
 
 
 @permission_required('products.change_product', raise_exception=True)
 def staff_product_update_list(request):
-    products = Product.objects.select_related('category', 'brand', 'last_updated_by').all().order_by('name')
+    products = Product.objects.select_related('category', 'brand', 'last_updated_by').order_by('name')
     search_query = request.GET.get('search', '').strip()
     if search_query:
         products = products.filter(name__icontains=search_query)
@@ -1828,12 +2339,12 @@ def staff_product_edit(request, product_id):
             raw_mrp = request.POST.get('mrp', '').strip()
             raw_stock = request.POST.get('stock', '').strip()
 
-            price = float(raw_price) if raw_price != '' else float(product.price)
-            mrp = float(raw_mrp) if raw_mrp != '' else 0.0
-            stock = int(float(raw_stock)) if raw_stock != '' else int(product.stock)
+            price = _to_decimal(raw_price, product.price) if raw_price != '' else product.price
+            mrp = _to_decimal(raw_mrp, Decimal('0.00')) if raw_mrp != '' else Decimal('0.00')
+            stock = max(0, int(float(raw_stock))) if raw_stock != '' else int(product.stock)
             post_search_query = request.POST.get('search', '')
 
-            if mrp > 0 and price > mrp:
+            if mrp > Decimal('0.00') and price > mrp:
                 messages.error(request, "Security Error: Selling rate MRP se zyada nahi ho sakta!")
                 redirect_url = reverse('staff_product_edit', args=[product.id])
                 if post_search_query:
@@ -1842,7 +2353,7 @@ def staff_product_edit(request, product_id):
 
             product.name = name
             product.price = price
-            product.mrp = mrp
+            product.mrp = mrp if mrp > Decimal('0.00') else None
             product.stock = stock
 
             if 'image' in request.FILES:
@@ -1859,23 +2370,23 @@ def staff_product_edit(request, product_id):
                 return redirect(f"{base_url}?{query_string}")
             return redirect(base_url)
 
-        except ValueError:
+        except (ValueError, InvalidOperation):
             messages.error(request, "Invalid input! Kripya numbers sahi format mein bharein.")
             return redirect('staff_product_edit', product_id=product.id)
 
     return render(request, 'erp/staff_product_edit.html', {
         'product': product,
-        'search_query': search_query
+        'search_query': search_query,
     })
 
 
 @permission_required('products.change_product', raise_exception=True)
 def smart_cleanup_dashboard(request):
-    products_without_photo = Product.objects.filter(Q(image='') | Q(image__isnull=True))
+    products_without_photo = Product.objects.filter(Q(image='') | Q(image__isnull=True)).select_related('category', 'brand')
     duplicates = Product.objects.values('name', 'mrp').annotate(name_count=Count('id')).filter(name_count__gt=1)
     duplicate_products = []
     for dup in duplicates:
-        items = Product.objects.filter(name=dup['name'], mrp=dup['mrp'])
+        items = Product.objects.filter(name=dup['name'], mrp=dup['mrp']).select_related('category', 'brand')
         duplicate_products.extend(list(items))
 
     if request.method == 'POST':
@@ -1901,8 +2412,7 @@ def run_auto_assign_brands(request):
     return redirect('smart_cleanup')
 
 
-@staff_member_required(login_url='/login/')
+@user_passes_test(lambda u: u.is_superuser)
 def test_celery_view(request):
-    # असली जादू यहाँ है: .delay() लगाने से यह काम बैकग्राउंड में चला जाता है
     test_background_task.delay("Pankaj Chachan")
     return HttpResponse("<h1>जादू देखिए! ✨</h1> <p>पेज तुरंत लोड हो गया, लेकिन 10 सेकंड वाला काम बैकग्राउंड में चल रहा है!</p>")

@@ -51,9 +51,11 @@
         <aside :class="filtersOpen ? 'block mb-6' : 'hidden'" class="lg:block w-full lg:w-1/4 xl:w-1/5">
             <div class="bg-white/80 lg:bg-white/55 lg:backdrop-blur-xl border border-white/70 p-6 rounded-2xl shadow-[0_8px_32px_rgba(31,38,135,0.05)] lg:sticky lg:top-32">
                 <h5 class="font-bold text-lg text-gray-900 mb-6 uppercase tracking-wider">Filters</h5>
-                <form id="filterForm" method="GET" action="{% url 'home' %}#full-collection" onsubmit="if(!window._keepPage){document.getElementById('pageInput').value=1;}" class="space-y-6">
+                <form id="filterForm" method="GET" action="{% url 'home' %}#full-collection" class="space-y-6">
                     {% if search_query %}<input type="hidden" name="search" value="{{ search_query }}">{% endif %}
-                    <input type="hidden" name="page" id="pageInput" value="{{ products.number|default:1 }}">
+                    {% if active_discount %}<input type="hidden" name="discount" value="{{ active_discount }}">{% endif %}
+                    {% if active_rating %}<input type="hidden" name="rating" value="{{ active_rating }}">{% endif %}
+                    {% if active_availability %}<input type="hidden" name="availability" value="{{ active_availability }}">{% endif %}
                     <div>
                         <label class="block text-sm font-bold text-gray-800 uppercase tracking-wide mb-2">Category</label>
                         <select name="category" class="w-full bg-white/80 border border-gray-200 rounded-xl px-4 py-2.5 text-sm focus:ring-2 focus:ring-[#D4AF37] outline-none transition cursor-pointer">
@@ -95,7 +97,9 @@
                 <h4 class="text-xl md:text-2xl font-extrabold text-gray-900">
                     {% if search_query %}Results for "{{ search_query }}"{% elif active_category %}Category Products{% else %}Trending Essentials{% endif %}
                 </h4>
-                <span class="text-sm text-gray-500 font-medium">Showing results</span>
+                <span class="text-sm text-gray-500 font-medium">
+                    Showing {{ products.paginator.count }} product{{ products.paginator.count|pluralize }}
+                </span>
             </div>
 
             <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4 md:gap-6 mb-8">
@@ -103,23 +107,51 @@
                 {% with variants=product.variants.all %}
                 <div class="relative flex flex-col bg-white/85 lg:bg-white/45 lg:backdrop-blur-xl border border-white/80 rounded-2xl p-4 shadow-[0_10px_30px_rgba(0,0,0,0.04)] hover:bg-white/85 hover:border-[#D4AF37]/50 hover:shadow-[0_20px_40px_rgba(0,0,0,0.1)] lg:hover:-translate-y-1.5 transition-all duration-300"
                      x-data="{
+                         variantsData: [
+                             {% for v in variants %}{ id: '{{ v.id }}', price: '{{ v.price }}', stock: {{ v.stock|default:0 }} }{% if not forloop.last %},{% endif %}{% endfor %}
+                         ],
                          hasVariants: {{ variants|length|yesno:'true,false' }},
-                         variant: '{% for v in variants %}{% if v.stock > 0 %}{{ v.id }},{% endif %}{% endfor %}'.split(',')[0] || '',
-                         displayPrice: '{% if variants %}{{ variants.0.price }}{% else %}{{ product.price }}{% endif %}',
+                         basePrice: '{{ product.price }}',
+                         baseStock: {{ product.stock|default:0 }},
+                         variant: '',
+                         displayPrice: '{{ product.price }}',
+                         availableStock: {{ product.stock|default:0 }},
+                         allOutOfStock: false,
                          qty: 1,
                          loading: false,
                          added: false,
+                         errorMsg: '',
                          init() {
-                             if (this.hasVariants && this.variant) {
-                                 const sel = this.$el.querySelector('select[x-model=variant]');
-                                 if (sel && sel.selectedIndex >= 0) {
-                                     this.displayPrice = sel.options[sel.selectedIndex].dataset.price || this.displayPrice;
+                             if (this.hasVariants) {
+                                 const firstAvail = this.variantsData.find(v => v.stock > 0);
+                                 if (firstAvail) {
+                                     this.variant = firstAvail.id;
+                                     this.displayPrice = firstAvail.price;
+                                     this.availableStock = firstAvail.stock;
+                                     this.allOutOfStock = false;
+                                 } else {
+                                     this.variant = '';
+                                     this.displayPrice = this.variantsData.length ? this.variantsData[0].price : this.basePrice;
+                                     this.availableStock = 0;
+                                     this.allOutOfStock = true;
                                  }
+                             } else {
+                                 this.availableStock = this.baseStock;
+                                 this.allOutOfStock = this.baseStock <= 0;
+                             }
+                         },
+                         onVariantChange() {
+                             const found = this.variantsData.find(v => v.id === this.variant);
+                             if (found) {
+                                 this.displayPrice = found.price;
+                                 this.availableStock = found.stock;
                              }
                          },
                          async submitCart(buyNow = false) {
+                             this.errorMsg = '';
+                             if (this.allOutOfStock) return;
                              if (this.hasVariants && !this.variant) {
-                                 alert('Kripya pehle available Size select karein!');
+                                 this.errorMsg = 'Size select karein!';
                                  return;
                              }
                              this.loading = true;
@@ -137,8 +169,10 @@
                                          variant_id: this.variant || null
                                      })
                                  });
-                                 if (!res.ok) throw new Error('Network error');
-                                 const d = await res.json();
+                                 const d = await res.json().catch(() => ({}));
+                                 if (!res.ok) {
+                                     throw new Error(d.error || 'Add failed');
+                                 }
                                  this.loading = false;
                                  this.added = true;
                                  setTimeout(() => { this.added = false; }, 1600);
@@ -150,18 +184,17 @@
                                  }
                              } catch (e) {
                                  this.loading = false;
-                                 console.error('Cart error:', e);
+                                 this.errorMsg = e.message || 'Error';
+                                 setTimeout(() => { this.errorMsg = ''; }, 3000);
                              }
                          }
                      }">
-                    
-                    <!-- Stock & Discount Badges -->
-                    {% if not variants and product.stock == 0 %}
-                        <span class="absolute top-3 left-3 bg-gray-700 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm z-10">Out of Stock</span>
-                    {% elif product.stock and product.stock < 5 %}
-                        <span class="absolute top-3 left-3 bg-red-500 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm z-10">Only {{ product.stock }} left</span>
-                    {% elif product.discount_percentage > 0 %}
-                        <span class="absolute top-3 left-3 bg-gray-900 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm z-10">{{ product.discount_percentage }}% OFF</span>
+
+                    <!-- Dynamic Stock & Discount Badges -->
+                    <span x-show="allOutOfStock" x-cloak class="absolute top-3 left-3 bg-gray-700 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm z-10">Out of Stock</span>
+                    <span x-show="!allOutOfStock && availableStock > 0 && availableStock < 5" x-cloak class="absolute top-3 left-3 bg-red-500 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm z-10">Only <span x-text="availableStock"></span> left</span>
+                    {% if not variants and product.discount_percentage > 0 %}
+                        <span x-show="!allOutOfStock && availableStock >= 5" class="absolute top-3 left-3 bg-gray-900 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm z-10">{{ product.discount_percentage }}% OFF</span>
                     {% endif %}
 
                     <a href="{% url 'add_to_wishlist' product.id %}" class="absolute top-3 right-3 bg-white/90 rounded-full w-8 h-8 flex items-center justify-center text-gray-400 hover:text-rose-500 shadow-sm transition z-10" aria-label="Add to Wishlist">❤️</a>
@@ -177,7 +210,7 @@
                     <!-- ADD TO CART & BUY NOW CONTROLS -->
                     <div>
                         {% if variants %}
-                            <select x-model="variant" @change="displayPrice = $event.target.options[$event.target.selectedIndex].dataset.price" class="w-full bg-white/80 border border-gray-200 rounded-lg text-xs py-1.5 px-2 mb-2 focus:ring-[#D4AF37] outline-none cursor-pointer">
+                            <select x-model="variant" @change="onVariantChange()" class="w-full bg-white/80 border border-gray-200 rounded-lg text-xs py-1.5 px-2 mb-2 focus:ring-[#D4AF37] outline-none cursor-pointer">
                                 {% for v in variants %}
                                     <option value="{{ v.id }}" data-price="{{ v.price }}" {% if v.stock == 0 %}disabled{% endif %}>
                                         {{ v.size_name }} (₹{{ v.price }}){% if v.stock == 0 %} - Out of Stock{% endif %}
@@ -189,15 +222,16 @@
                                 1 Unit
                             </div>
                         {% endif %}
-                        
-                        {% if not variants and product.stock == 0 %}
+
+                        <template x-if="allOutOfStock">
                             <button type="button" disabled class="w-full bg-gray-200 text-gray-500 font-bold text-xs py-2 rounded-lg cursor-not-allowed">
                                 Out of Stock
                             </button>
-                        {% else %}
+                        </template>
+
+                        <template x-if="!allOutOfStock">
                             <div class="flex gap-2">
-                                <!-- ADD TO CART BUTTON -->
-                                <button type="button" 
+                                <button type="button"
                                     @click="submitCart(false)"
                                     :disabled="loading || (hasVariants && !variant)"
                                     :class="added ? 'bg-green-600 text-white border-green-600' : 'bg-white/80 border-blue-600/40 text-blue-700 hover:bg-blue-50'"
@@ -207,21 +241,22 @@
                                     <span x-show="added" x-cloak>✔ Added</span>
                                 </button>
 
-                                <!-- BUY NOW BUTTON -->
-                                <button type="button" 
+                                <button type="button"
                                     @click="submitCart(true)"
                                     :disabled="loading || (hasVariants && !variant)"
                                     class="flex-1 bg-orange-400 text-gray-900 font-bold text-xs py-2 rounded-lg hover:bg-orange-500 transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed">
                                     ⚡ Buy
                                 </button>
                             </div>
-                        {% endif %}
+                        </template>
+
+                        <p x-show="errorMsg" x-cloak x-text="errorMsg" class="text-[11px] text-rose-600 font-semibold mt-1 text-center"></p>
                     </div>
 
                     <a href="{% url 'product_detail' product.id %}" class="block mt-3">
                         <div class="flex items-baseline gap-2 mb-1 flex-wrap">
                             <span class="text-lg font-extrabold text-gray-900" x-text="'₹' + displayPrice">₹{{ product.price }}</span>
-                            {% if product.mrp and product.mrp > product.price %}
+                            {% if not variants and product.mrp and product.mrp > product.price %}
                                 <span class="text-xs text-gray-500 line-through">₹{{ product.mrp }}</span>
                                 <span class="text-[11px] font-bold text-green-600">{{ product.discount_percentage }}% off</span>
                             {% endif %}
@@ -240,25 +275,25 @@
                 {% endfor %}
             </div>
 
-            <!-- PAGINATION -->
+            <!-- SEO-FRIENDLY PAGINATION (Preserves all active filters) -->
             {% if products.has_other_pages %}
             <div class="flex justify-center items-center gap-3 my-8">
                 {% if products.has_previous %}
-                <button type="button" onclick="goToPage({{ products.previous_page_number }})" class="bg-white/90 border border-gray-200 text-gray-800 hover:bg-[#D4AF37] hover:text-white font-bold px-5 py-2.5 rounded-xl transition text-sm">&larr; Previous</button>
+                <a href="?{% if querystring %}{{ querystring }}&{% endif %}page={{ products.previous_page_number }}#full-collection"
+                   class="bg-white/90 border border-gray-200 text-gray-800 hover:bg-[#D4AF37] hover:text-white font-bold px-5 py-2.5 rounded-xl transition text-sm">
+                    &larr; Previous
+                </a>
                 {% endif %}
-                <span class="bg-white/80 px-4 py-2 rounded-xl text-sm font-bold text-gray-700 border border-gray-200">Page {{ products.number }} of {{ products.paginator.num_pages }}</span>
+                <span class="bg-white/80 px-4 py-2 rounded-xl text-sm font-bold text-gray-700 border border-gray-200">
+                    Page {{ products.number }} of {{ products.paginator.num_pages }}
+                </span>
                 {% if products.has_next %}
-                <button type="button" onclick="goToPage({{ products.next_page_number }})" class="bg-white/90 border border-gray-200 text-gray-800 hover:bg-[#D4AF37] hover:text-white font-bold px-5 py-2.5 rounded-xl transition text-sm">Next &rarr;</button>
+                <a href="?{% if querystring %}{{ querystring }}&{% endif %}page={{ products.next_page_number }}#full-collection"
+                   class="bg-white/90 border border-gray-200 text-gray-800 hover:bg-[#D4AF37] hover:text-white font-bold px-5 py-2.5 rounded-xl transition text-sm">
+                    Next &rarr;
+                </a>
                 {% endif %}
             </div>
-            <script>
-                function goToPage(pageNumber) {
-                    window._keepPage = true;
-                    const form = document.getElementById('filterForm');
-                    document.getElementById('pageInput').value = pageNumber;
-                    form.submit();
-                }
-            </script>
             {% endif %}
         </main>
     </div>
@@ -296,11 +331,22 @@
     </div>
 </div>
 
-<!-- 🌟 STICKY CART BAR (Listens to unified cart-updated event from base.html & Add to Cart) -->
+<!-- 🌟 STICKY CART BAR (Hydrates on page load & listens to cart-updated events) -->
 <div x-data="{
          items: 0,
          total: '0.00',
-         show: false
+         show: false,
+         async init() {
+             try {
+                 const res = await fetch('{% url 'cart_summary_ajax' %}', { credentials: 'same-origin' });
+                 if (res.ok) {
+                     const d = await res.json();
+                     this.items = parseInt(d.items) || 0;
+                     this.total = Number(d.total || 0).toFixed(2);
+                     this.show = this.items > 0;
+                 }
+             } catch (e) {}
+         }
      }"
      @cart-updated.window="items = parseInt($event.detail.items) || 0; total = Number($event.detail.total || 0).toFixed(2); show = items > 0"
      x-show="show" x-cloak x-transition
