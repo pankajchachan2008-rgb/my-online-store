@@ -193,6 +193,30 @@ class ProductImageInline(admin.TabularInline):
     extra = 3
     show_change_link = True
 
+@admin.action(
+    permissions=['change'],
+    description="✅ Selected Out-of-Stock Products ko In-Stock karein (Stock = 50)",
+)
+def mark_selected_in_stock(modeladmin, request, queryset):
+    prod_updated = queryset.filter(stock__lte=0).update(stock=50)
+    var_updated = ProductVariant.objects.filter(product__in=queryset, stock__lte=0).update(stock=50)
+    messages.success(
+        request,
+        f"✅ {prod_updated} products aur {var_updated} variants ka stock 50 set ho gaya!",
+    )
+
+
+@admin.action(
+    permissions=['change'],
+    description="🚀 POORE STORE ke saare Out-of-Stock ko In-Stock karein (Stock = 50)",
+)
+def mark_all_out_of_stock_in_stock(modeladmin, request, queryset):
+    prod_updated = Product.objects.filter(stock__lte=0).update(stock=50)
+    var_updated = ProductVariant.objects.filter(stock__lte=0).update(stock=50)
+    messages.success(
+        request,
+        f"🚀 Poore store ke {prod_updated} products aur {var_updated} variants ab In-Stock (50) ho gaye!",
+    )
 
 # -----------------------------
 # Product Admin (With Bulk Excel Import Automation)
@@ -210,6 +234,7 @@ class ProductAdmin(admin.ModelAdmin):
     readonly_fields = ('sku', 'last_updated_by', 'updated_at')
     inlines = [ProductVariantInline, ProductImageInline]
     list_per_page = 20
+    actions = [mark_selected_in_stock, mark_all_out_of_stock_in_stock]
 
     def product_image(self, obj):
         if obj.image:

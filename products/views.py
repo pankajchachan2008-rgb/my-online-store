@@ -1117,7 +1117,7 @@ def profile_page(request):
 
     return render(request, 'products/profile.html', {
         'profile': profile,
-        'orders': Order.objects.filter(user=request.user).order_by('-created_at'),
+        'orders': Order.objects.filter(user=request.user).prefetch_related('items').order_by('-created_at'),
         'addresses': Address.objects.filter(user=request.user),
         'transactions': WalletTransaction.objects.filter(user=request.user).order_by('-created_at'),
     })
@@ -1210,7 +1210,7 @@ def view_wishlist(request):
     return render(
         request,
         'products/wishlist.html',
-        {'wishlist': Wishlist.objects.filter(user=request.user).select_related('product', 'product__brand')},
+        {'wishlist': Wishlist.objects.filter(user=request.user).select_related('product', 'product__brand').prefetch_related('product__variants')}
     )
 
 
@@ -1346,7 +1346,7 @@ def download_invoice(request, order_id):
         return HttpResponse('Error generating PDF', status=500)
     return response
 
-
+@require_POST
 @login_required(login_url='/login/')
 def cancel_order(request, order_id):
     with transaction.atomic():
@@ -1404,7 +1404,7 @@ def cancel_order(request, order_id):
     messages.success(request, "Order Cancelled, stock restored & balance updated.")
     return redirect('profile')
 
-
+@require_POST
 @login_required(login_url='/login/')
 def delete_address(request, address_id):
     get_object_or_404(Address, id=address_id, user=request.user).delete()
