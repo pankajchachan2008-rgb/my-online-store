@@ -5,35 +5,178 @@
 <!-- Hidden CSRF token for AJAX Add to Cart / Buy Now calls -->
 {% csrf_token %}
 
-<!-- 🌟 1. ALPINE.JS DYNAMIC CAROUSEL -->
-{% if banners %}
-<div x-data="{ activeSlide: 0, slides: {{ banners|length }}, init() { if (this.slides > 1) { setInterval(() => this.activeSlide = (this.activeSlide + 1) % this.slides, 5000) } } }" class="relative w-full h-[320px] md:h-[45vh] mb-8 rounded-2xl overflow-hidden shadow-2xl">
+<!-- 🌟 1. SMART HERO BANNER STUDIO (Auto-Adjust, Mobile/Desktop Media, Overlay Editor, Audio/Video Sound) -->
+{% if hero_banners %}
+<div x-data="{
+         activeSlide: 0,
+         slides: {{ hero_banners|length }},
+         paused: false,
+         soundOn: false,
+         timer: null,
+         init() {
+             if (this.slides > 1) {
+                 this.timer = setInterval(() => {
+                     if (!this.paused) this.nextSlide();
+                 }, 5500);
+             }
+         },
+         nextSlide() {
+             this.activeSlide = (this.activeSlide + 1) % this.slides;
+             this.$nextTick(() => this.syncMediaSound());
+         },
+         prevSlide() {
+             this.activeSlide = (this.activeSlide - 1 + this.slides) % this.slides;
+             this.$nextTick(() => this.syncMediaSound());
+         },
+         goToSlide(idx) {
+             this.activeSlide = idx;
+             this.$nextTick(() => this.syncMediaSound());
+         },
+         toggleSound() {
+             this.soundOn = !this.soundOn;
+             this.syncMediaSound();
+         },
+         syncMediaSound() {
+             const audios = this.$el.querySelectorAll('audio[data-slide-idx]');
+             audios.forEach(a => {
+                 const idx = parseInt(a.dataset.slideIdx);
+                 if (this.soundOn && idx === this.activeSlide) {
+                     a.currentTime = a.paused ? a.currentTime : a.currentTime;
+                     a.play().catch(() => {});
+                 } else {
+                     a.pause();
+                     a.currentTime = 0;
+                 }
+             });
+             const videos = this.$el.querySelectorAll('video[data-slide-idx]');
+             videos.forEach(v => {
+                 const idx = parseInt(v.dataset.slideIdx);
+                 v.muted = !(this.soundOn && idx === this.activeSlide);
+             });
+         }
+     }"
+     @mouseenter="paused = true"
+     @mouseleave="paused = false"
+     class="relative w-full {{ hero_banners.0.height_classes }} mb-8 rounded-2xl overflow-hidden shadow-2xl bg-slate-900">
+
     <div class="relative w-full h-full">
-        {% for banner in banners %}
+        {% for banner in hero_banners %}
         <div x-show="activeSlide === {{ forloop.counter0 }}" x-cloak x-transition.opacity.duration.700ms class="absolute inset-0">
-            <a href="{% if banner.category %}{% url 'home' %}?category={{ banner.category.id }}#full-collection{% else %}#full-collection{% endif %}" class="block w-full h-full relative group">
-                <div class="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-transparent z-10 pointer-events-none"></div>
+            <a href="{{ banner.target_url }}" class="block w-full h-full relative group overflow-hidden">
+
+                <!-- Media Layer (Video / Smart Auto-Fit Image / Mobile Image) -->
                 {% if banner.animated_file %}
-                    <video autoplay loop muted playsinline class="w-full h-full object-cover group-hover:scale-105 transition duration-700">
+                    <video autoplay loop muted playsinline data-slide-idx="{{ forloop.counter0 }}"
+                           class="w-full h-full {% if banner.fit_mode == 'contain' or banner.fit_mode == 'smart_contain' %}object-contain bg-black{% else %}object-cover{% endif %} {{ banner.object_position_class }} transition duration-700">
                         <source src="{{ banner.animated_file.url }}" type="video/mp4">
                     </video>
-                {% elif banner.image %}
-                    <img src="{{ banner.image.url }}" alt="{{ banner.title|default:'Store Banner' }}" class="w-full h-full object-cover group-hover:scale-105 transition duration-700">
+                {% elif banner.image or banner.mobile_image %}
+                    <!-- Blurred Smart Background (Prevents Cropping in Auto-Fit Smart mode) -->
+                    {% if banner.fit_mode == 'smart_contain' %}
+                        {% if banner.image %}
+                            <img src="{{ banner.image.url }}" alt="" aria-hidden="true"
+                                 class="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-75 pointer-events-none {% if banner.mobile_image %}hidden md:block{% endif %}">
+                        {% endif %}
+                        {% if banner.mobile_image %}
+                            <img src="{{ banner.mobile_image.url }}" alt="" aria-hidden="true"
+                                 class="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-75 pointer-events-none md:hidden">
+                        {% endif %}
+                    {% endif %}
+
+                    <!-- Foreground Crisp Image (Desktop + Optional Dedicated Mobile Image) -->
+                    {% if banner.mobile_image %}
+                        <img src="{{ banner.mobile_image.url }}" alt="{{ banner.title|default:'Store Banner' }}"
+                             class="relative z-10 w-full h-full md:hidden {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain{% endif %} {{ banner.object_position_class }} transition duration-700">
+                        {% if banner.image %}
+                            <img src="{{ banner.image.url }}" alt="{{ banner.title|default:'Store Banner' }}"
+                                 class="relative z-10 w-full h-full hidden md:block {% if banner.fit_mode == 'cover' %}object-cover group-hover:scale-105{% else %}object-contain{% endif %} {{ banner.object_position_class }} transition duration-700">
+                        {% else %}
+                            <img src="{{ banner.mobile_image.url }}" alt="{{ banner.title|default:'Store Banner' }}"
+                                 class="relative z-10 w-full h-full hidden md:block {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain{% endif %} {{ banner.object_position_class }} transition duration-700">
+                        {% endif %}
+                    {% elif banner.image %}
+                        <img src="{{ banner.image.url }}" alt="{{ banner.title|default:'Store Banner' }}"
+                             class="relative z-10 w-full h-full {% if banner.fit_mode == 'cover' %}object-cover group-hover:scale-105{% else %}object-contain{% endif %} {{ banner.object_position_class }} transition duration-700">
+                    {% endif %}
                 {% endif %}
-                {% if banner.title %}
-                <div class="absolute inset-0 flex items-center justify-center z-20 pointer-events-none px-4">
-                    <h2 class="text-3xl md:text-6xl font-extrabold text-white uppercase tracking-widest text-center drop-shadow-[0_5px_15px_rgba(0,0,0,0.8)] font-['Jost']">{{ banner.title }}</h2>
+
+                <!-- Dynamic Dark Overlay & Built-in Text Editor Layer -->
+                {% if banner.badge_text or banner.title or banner.subtitle or banner.button_text %}
+                <div class="absolute inset-0 z-20 flex flex-col justify-center px-6 md:px-14 pointer-events-none
+                            {% if banner.text_alignment == 'left' %}items-start text-left{% elif banner.text_alignment == 'right' %}items-end text-right{% else %}items-center text-center{% endif %}"
+                     style="background-color: rgba(0, 0, 0, {{ banner.overlay_opacity_css }});">
+                    {% if banner.badge_text %}
+                        <span class="inline-block bg-[#D4AF37] text-gray-900 text-[10px] md:text-xs font-extrabold uppercase tracking-widest px-3.5 py-1 rounded-full shadow-lg mb-2.5">
+                            {{ banner.badge_text }}
+                        </span>
+                    {% endif %}
+                    {% if banner.title %}
+                        <h2 class="text-2xl sm:text-4xl md:text-5xl lg:text-6xl font-extrabold uppercase tracking-wide drop-shadow-[0_4px_14px_rgba(0,0,0,0.8)] font-['Jost'] max-w-4xl leading-tight"
+                            style="color: {{ banner.text_color|default:'#FFFFFF' }};">
+                            {{ banner.title }}
+                        </h2>
+                    {% endif %}
+                    {% if banner.subtitle %}
+                        <p class="mt-2 text-xs sm:text-sm md:text-lg font-medium max-w-2xl drop-shadow-[0_2px_8px_rgba(0,0,0,0.8)]"
+                           style="color: {{ banner.text_color|default:'#FFFFFF' }}; opacity: 0.95;">
+                            {{ banner.subtitle }}
+                        </p>
+                    {% endif %}
+                    {% if banner.button_text %}
+                        <span class="mt-4 inline-flex items-center gap-2 bg-[#D4AF37] text-gray-900 font-extrabold text-xs md:text-sm uppercase tracking-wider px-5 py-2.5 rounded-xl shadow-xl group-hover:bg-white transition">
+                            {{ banner.button_text }} ➔
+                        </span>
+                    {% endif %}
                 </div>
                 {% endif %}
             </a>
+
+            <!-- Pre-Installed or Custom Audio Track for this Slide -->
+            {% if banner.custom_audio %}
+                <audio data-slide-idx="{{ forloop.counter0 }}" preload="none" {% if banner.audio_loop %}loop{% endif %}>
+                    <source src="{{ banner.custom_audio.url }}">
+                </audio>
+            {% elif banner.preset_audio and banner.preset_audio != 'none' %}
+                <audio data-slide-idx="{{ forloop.counter0 }}" preload="none" {% if banner.audio_loop %}loop{% endif %}>
+                    <source src="{% static banner.preset_audio %}" type="audio/wav">
+                </audio>
+            {% endif %}
         </div>
         {% endfor %}
     </div>
+
+    <!-- 🔊 Sound On/Off Button (Shown automatically when active slide has Audio or Video) -->
+    {% for banner in hero_banners %}
+        {% if banner.has_audio or banner.animated_file %}
+        <button type="button"
+                x-show="activeSlide === {{ forloop.counter0 }}" x-cloak
+                @click.prevent.stop="toggleSound()"
+                class="absolute top-4 right-4 z-30 bg-black/65 hover:bg-black/85 backdrop-blur-md text-white border border-white/30 text-xs font-bold px-3.5 py-2 rounded-full shadow-lg flex items-center gap-1.5 transition">
+            <span x-show="!soundOn">🔇 Tap for Sound</span>
+            <span x-show="soundOn" x-cloak class="text-[#D4AF37]">🔊 Sound On</span>
+        </button>
+        {% endif %}
+    {% endfor %}
+
+    <!-- Prev / Next Arrows (Multi-Slide) -->
+    {% if hero_banners|length > 1 %}
+    <button type="button" @click="prevSlide()" aria-label="Previous slide"
+            class="absolute left-3 top-1/2 -translate-y-1/2 z-30 w-10 h-10 rounded-full bg-black/45 hover:bg-black/75 text-white flex items-center justify-center backdrop-blur-sm transition text-lg font-bold">
+        ‹
+    </button>
+    <button type="button" @click="nextSlide()" aria-label="Next slide"
+            class="absolute right-3 top-1/2 -translate-y-1/2 z-30 w-10 h-10 rounded-full bg-black/45 hover:bg-black/75 text-white flex items-center justify-center backdrop-blur-sm transition text-lg font-bold">
+        ›
+    </button>
+
     <div class="absolute bottom-4 left-0 right-0 flex justify-center gap-2 z-30">
-        {% for banner in banners %}
-        <button type="button" @click="activeSlide = {{ forloop.counter0 }}" :class="{'w-8 bg-[#D4AF37]': activeSlide === {{ forloop.counter0 }}, 'w-3 bg-white/50': activeSlide !== {{ forloop.counter0 }}}" class="h-3 rounded-full transition-all duration-300" aria-label="Slide {{ forloop.counter }}"></button>
+        {% for banner in hero_banners %}
+        <button type="button" @click="goToSlide({{ forloop.counter0 }})"
+                :class="{'w-8 bg-[#D4AF37]': activeSlide === {{ forloop.counter0 }}, 'w-3 bg-white/55': activeSlide !== {{ forloop.counter0 }}}"
+                class="h-2.5 rounded-full transition-all duration-300" aria-label="Slide {{ forloop.counter }}"></button>
         {% endfor %}
     </div>
+    {% endif %}
 </div>
 {% endif %}
 
@@ -275,7 +418,7 @@
                 {% endfor %}
             </div>
 
-            <!-- SEO-FRIENDLY PAGINATION (Preserves all active filters) -->
+            <!-- SEO-FRIENDLY PAGINATION -->
             {% if products.has_other_pages %}
             <div class="flex justify-center items-center gap-3 my-8">
                 {% if products.has_previous %}
@@ -299,8 +442,81 @@
     </div>
 </div>
 
+<!-- 🎯 3. MID-PAGE OFFER BANNERS (Controlled from Admin Placement = Mid-Page) -->
+{% if mid_banners %}
+<div class="max-w-[1600px] mx-auto px-4 lg:px-8 mb-12 space-y-6">
+    {% for banner in mid_banners %}
+    <div x-data="{
+             soundOn: false,
+             toggleSound() {
+                 this.soundOn = !this.soundOn;
+                 const a = this.$el.querySelector('audio');
+                 const v = this.$el.querySelector('video');
+                 if (a) { this.soundOn ? a.play().catch(() => {}) : (a.pause(), a.currentTime = 0); }
+                 if (v) { v.muted = !this.soundOn; }
+             }
+         }"
+         class="relative w-full {{ banner.height_classes }} rounded-3xl overflow-hidden shadow-xl bg-slate-900">
+        <a href="{{ banner.target_url }}" class="block w-full h-full relative group overflow-hidden">
+            {% if banner.animated_file %}
+                <video autoplay loop muted playsinline class="w-full h-full {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain bg-black{% endif %} {{ banner.object_position_class }}">
+                    <source src="{{ banner.animated_file.url }}" type="video/mp4">
+                </video>
+            {% elif banner.image or banner.mobile_image %}
+                {% if banner.fit_mode == 'smart_contain' %}
+                    <img src="{% if banner.image %}{{ banner.image.url }}{% else %}{{ banner.mobile_image.url }}{% endif %}" alt="" aria-hidden="true"
+                         class="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-75 pointer-events-none">
+                {% endif %}
+                {% if banner.mobile_image %}
+                    <img src="{{ banner.mobile_image.url }}" alt="{{ banner.title|default:'Offer Banner' }}"
+                         class="relative z-10 w-full h-full md:hidden {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain{% endif %} {{ banner.object_position_class }}" loading="lazy">
+                {% endif %}
+                {% if banner.image %}
+                    <img src="{{ banner.image.url }}" alt="{{ banner.title|default:'Offer Banner' }}"
+                         class="relative z-10 w-full h-full {% if banner.mobile_image %}hidden md:block{% endif %} {% if banner.fit_mode == 'cover' %}object-cover group-hover:scale-105{% else %}object-contain{% endif %} {{ banner.object_position_class }} transition duration-700" loading="lazy">
+                {% endif %}
+            {% endif %}
+
+            {% if banner.badge_text or banner.title or banner.subtitle or banner.button_text %}
+            <div class="absolute inset-0 z-20 flex flex-col justify-center px-6 md:px-14 pointer-events-none
+                        {% if banner.text_alignment == 'left' %}items-start text-left{% elif banner.text_alignment == 'right' %}items-end text-right{% else %}items-center text-center{% endif %}"
+                 style="background-color: rgba(0, 0, 0, {{ banner.overlay_opacity_css }});">
+                {% if banner.badge_text %}
+                    <span class="inline-block bg-[#D4AF37] text-gray-900 text-[10px] md:text-xs font-extrabold uppercase tracking-widest px-3 py-1 rounded-full mb-2">{{ banner.badge_text }}</span>
+                {% endif %}
+                {% if banner.title %}
+                    <h3 class="text-2xl md:text-4xl font-extrabold uppercase tracking-wide font-['Jost'] drop-shadow-lg" style="color: {{ banner.text_color|default:'#FFFFFF' }};">{{ banner.title }}</h3>
+                {% endif %}
+                {% if banner.subtitle %}
+                    <p class="mt-1.5 text-xs md:text-base max-w-2xl drop-shadow" style="color: {{ banner.text_color|default:'#FFFFFF' }}; opacity: 0.95;">{{ banner.subtitle }}</p>
+                {% endif %}
+                {% if banner.button_text %}
+                    <span class="mt-3 inline-flex items-center gap-2 bg-[#D4AF37] text-gray-900 font-extrabold text-xs md:text-sm uppercase tracking-wider px-5 py-2 rounded-xl shadow-lg group-hover:bg-white transition">{{ banner.button_text }} ➔</span>
+                {% endif %}
+            </div>
+            {% endif %}
+        </a>
+
+        {% if banner.custom_audio %}
+            <audio preload="none" {% if banner.audio_loop %}loop{% endif %}><source src="{{ banner.custom_audio.url }}"></audio>
+        {% elif banner.preset_audio and banner.preset_audio != 'none' %}
+            <audio preload="none" {% if banner.audio_loop %}loop{% endif %}><source src="{% static banner.preset_audio %}" type="audio/wav"></audio>
+        {% endif %}
+
+        {% if banner.has_audio or banner.animated_file %}
+        <button type="button" @click.prevent.stop="toggleSound()"
+                class="absolute top-3 right-3 z-30 bg-black/65 hover:bg-black/85 text-white border border-white/30 text-xs font-bold px-3 py-1.5 rounded-full shadow-md transition">
+            <span x-show="!soundOn">🔇 Sound</span>
+            <span x-show="soundOn" x-cloak class="text-[#D4AF37]">🔊 Playing</span>
+        </button>
+        {% endif %}
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
+
 <!-- WHY CHOOSE US SECTION -->
-<div class="max-w-[1600px] mx-auto px-4 lg:px-8 mb-16">
+<div class="max-w-[1600px] mx-auto px-4 lg:px-8 mb-12">
     <div class="bg-gradient-to-r from-emerald-50/90 via-teal-50/70 to-emerald-50/90 border border-emerald-100 rounded-[2.5rem] p-8 md:p-12 shadow-sm">
         <div class="text-center max-w-2xl mx-auto mb-10">
             <h3 class="font-['Jost'] text-3xl font-black text-gray-900 mb-2">Why Chachan General Store ?</h3>
@@ -330,6 +546,79 @@
         </div>
     </div>
 </div>
+
+<!-- 🎁 4. BOTTOM PROMO BANNERS (Controlled from Admin Placement = Bottom Promo) -->
+{% if bottom_banners %}
+<div class="max-w-[1600px] mx-auto px-4 lg:px-8 mb-16 space-y-6">
+    {% for banner in bottom_banners %}
+    <div x-data="{
+             soundOn: false,
+             toggleSound() {
+                 this.soundOn = !this.soundOn;
+                 const a = this.$el.querySelector('audio');
+                 const v = this.$el.querySelector('video');
+                 if (a) { this.soundOn ? a.play().catch(() => {}) : (a.pause(), a.currentTime = 0); }
+                 if (v) { v.muted = !this.soundOn; }
+             }
+         }"
+         class="relative w-full {{ banner.height_classes }} rounded-3xl overflow-hidden shadow-xl bg-slate-900">
+        <a href="{{ banner.target_url }}" class="block w-full h-full relative group overflow-hidden">
+            {% if banner.animated_file %}
+                <video autoplay loop muted playsinline class="w-full h-full {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain bg-black{% endif %} {{ banner.object_position_class }}">
+                    <source src="{{ banner.animated_file.url }}" type="video/mp4">
+                </video>
+            {% elif banner.image or banner.mobile_image %}
+                {% if banner.fit_mode == 'smart_contain' %}
+                    <img src="{% if banner.image %}{{ banner.image.url }}{% else %}{{ banner.mobile_image.url }}{% endif %}" alt="" aria-hidden="true"
+                         class="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-75 pointer-events-none">
+                {% endif %}
+                {% if banner.mobile_image %}
+                    <img src="{{ banner.mobile_image.url }}" alt="{{ banner.title|default:'Promo Banner' }}"
+                         class="relative z-10 w-full h-full md:hidden {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain{% endif %} {{ banner.object_position_class }}" loading="lazy">
+                {% endif %}
+                {% if banner.image %}
+                    <img src="{{ banner.image.url }}" alt="{{ banner.title|default:'Promo Banner' }}"
+                         class="relative z-10 w-full h-full {% if banner.mobile_image %}hidden md:block{% endif %} {% if banner.fit_mode == 'cover' %}object-cover group-hover:scale-105{% else %}object-contain{% endif %} {{ banner.object_position_class }} transition duration-700" loading="lazy">
+                {% endif %}
+            {% endif %}
+
+            {% if banner.badge_text or banner.title or banner.subtitle or banner.button_text %}
+            <div class="absolute inset-0 z-20 flex flex-col justify-center px-6 md:px-14 pointer-events-none
+                        {% if banner.text_alignment == 'left' %}items-start text-left{% elif banner.text_alignment == 'right' %}items-end text-right{% else %}items-center text-center{% endif %}"
+                 style="background-color: rgba(0, 0, 0, {{ banner.overlay_opacity_css }});">
+                {% if banner.badge_text %}
+                    <span class="inline-block bg-[#D4AF37] text-gray-900 text-[10px] md:text-xs font-extrabold uppercase tracking-widest px-3 py-1 rounded-full mb-2">{{ banner.badge_text }}</span>
+                {% endif %}
+                {% if banner.title %}
+                    <h3 class="text-2xl md:text-4xl font-extrabold uppercase tracking-wide font-['Jost'] drop-shadow-lg" style="color: {{ banner.text_color|default:'#FFFFFF' }};">{{ banner.title }}</h3>
+                {% endif %}
+                {% if banner.subtitle %}
+                    <p class="mt-1.5 text-xs md:text-base max-w-2xl drop-shadow" style="color: {{ banner.text_color|default:'#FFFFFF' }}; opacity: 0.95;">{{ banner.subtitle }}</p>
+                {% endif %}
+                {% if banner.button_text %}
+                    <span class="mt-3 inline-flex items-center gap-2 bg-[#D4AF37] text-gray-900 font-extrabold text-xs md:text-sm uppercase tracking-wider px-5 py-2 rounded-xl shadow-lg group-hover:bg-white transition">{{ banner.button_text }} ➔</span>
+                {% endif %}
+            </div>
+            {% endif %}
+        </a>
+
+        {% if banner.custom_audio %}
+            <audio preload="none" {% if banner.audio_loop %}loop{% endif %}><source src="{{ banner.custom_audio.url }}"></audio>
+        {% elif banner.preset_audio and banner.preset_audio != 'none' %}
+            <audio preload="none" {% if banner.audio_loop %}loop{% endif %}><source src="{% static banner.preset_audio %}" type="audio/wav"></audio>
+        {% endif %}
+
+        {% if banner.has_audio or banner.animated_file %}
+        <button type="button" @click.prevent.stop="toggleSound()"
+                class="absolute top-3 right-3 z-30 bg-black/65 hover:bg-black/85 text-white border border-white/30 text-xs font-bold px-3 py-1.5 rounded-full shadow-md transition">
+            <span x-show="!soundOn">🔇 Sound</span>
+            <span x-show="soundOn" x-cloak class="text-[#D4AF37]">🔊 Playing</span>
+        </button>
+        {% endif %}
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
 
 <!-- 🌟 STICKY CART BAR (Hydrates on page load & listens to cart-updated events) -->
 <div x-data="{

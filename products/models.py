@@ -15,7 +15,7 @@ from cloudinary_storage.storage import VideoMediaCloudinaryStorage, MediaCloudin
 
 def compress_and_square_image(image_field):
     """
-    Helper to crop and resize newly uploaded images to 600x600 JPEG (85% quality).
+    Helper to crop and resize newly uploaded product images to 600x600 JPEG (85% quality).
     Only runs when a new uncommitted file is uploaded in memory, preventing
     unnecessary Cloudinary re-downloads on routine model saves (like stock updates).
     """
@@ -51,6 +51,45 @@ def compress_and_square_image(image_field):
         return File(output, name=new_image_name)
     except Exception as e:
         print(f"Image processing error: {e}")
+        return image_field
+
+
+def optimize_banner_image(image_field, max_width=1600):
+    """
+    Optimizes newly uploaded banner images while preserving their ORIGINAL aspect ratio
+    (no forced square cropping) so banner text/products are never cut off.
+    """
+    if not image_field or getattr(image_field, '_committed', True):
+        return image_field
+
+    try:
+        img = Image.open(image_field)
+        if img.mode in ('RGBA', 'P'):
+            background = Image.new('RGB', img.size, (255, 255, 255))
+            if img.mode == 'RGBA':
+                background.paste(img, mask=img.split()[3])
+            else:
+                background.paste(img.convert('RGB'))
+            img = background
+        elif img.mode != 'RGB':
+            img = img.convert('RGB')
+
+        width, height = img.size
+        if width > max_width:
+            ratio = max_width / float(width)
+            new_height = max(1, int(height * ratio))
+            img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+
+        output = BytesIO()
+        img.save(output, format='JPEG', quality=86, optimize=True)
+        output.seek(0)
+
+        base_filename = os.path.basename(image_field.name).rsplit('.', 1)[0]
+        if not base_filename.endswith('_opt'):
+            base_filename = f"{base_filename}_opt"
+        return File(output, name=f"{base_filename}.jpg")
+    except Exception as e:
+        print(f"Banner image optimization error: {e}")
         return image_field
 
 
@@ -94,7 +133,7 @@ class Product(models.Model):
     color = models.CharField(max_length=50, blank=True, null=True, help_text="e.g., Black, White, Red, Blue")
     size = models.CharField(max_length=50, blank=True, null=True, help_text="General Size e.g., S, M, L, XL (Filter ke liye)")
 
-    # 🌟 Audit Fields (Staff panel ke liye track karne ke liye ki kisne update kiya)
+    # Audit Fields (Staff panel tracking)
     last_updated_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='updated_products')
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -123,13 +162,11 @@ class Product(models.Model):
         return reverse('product_detail', args=[str(self.id)])
 
     def save(self, *args, **kwargs):
-        # Prevent unique constraint IntegrityError when SKU is left blank in forms
         if not self.sku or not str(self.sku).strip():
             self.sku = None
         else:
             self.sku = str(self.sku).strip()
 
-        # Only resize/compress when a new image file is uploaded
         if self.image and not getattr(self.image, '_committed', True):
             self.image = compress_and_square_image(self.image)
 
@@ -306,33 +343,211 @@ def save_user_profile(sender, instance, **kwargs):
 
 
 class Banner(models.Model):
-    title = models.CharField(max_length=200, blank=True, null=True)
+    PLACEMENT_CHOICES = (
+        ('hero', 'Top Hero Slider (Homepage Top)'),
+        ('mid_page', 'Mid-Page Offer Banner (After Products)'),
+        ('bottom_promo', 'Bottom Promo Banner (Above Footer)'),
+    )
+    FIT_MODE_CHOICES = (
+        ('smart_contain', 'Auto-Fit Smart (No Cropping + Blurred BG)'),
+        ('cover', 'Full-Bleed Cover (Edge-to-Edge)'),
+        ('contain', 'Clean Fit (White/Dark Padding, Zero Crop)'),
+    )
+    POSITION_CHOICES = (
+        ('center', 'Center'),
+        ('top', 'Top Focus'),
+        ('bottom', 'Bottom Focus'),
+        ('left', 'Left Focus'),
+        ('right', 'Right Focus'),
+    )
+    HEIGHT_CHOICES = (
+        ('compact', 'Compact (Slim Strip)'),
+        ('medium', 'Medium (Standard Hero)'),
+        ('tall', 'Tall (Full Showcase)'),
+    )
+    ALIGN_CHOICES = (
+        ('center', 'Center'),
+        ('left', 'Left'),
+        ('right', 'Right'),
+    )
+    PRESET_AUDIO_CHOICES = (
+        ('none', '🔇 No Pre-Installed Audio'),
+        ('audio/festive_jingle.wav', '🎉 Festive Celebration Jingle'),
+        ('audio/mega_sale.wav', '🔥 Mega Sale Upbeat Tune'),
+        ('audio/soft_store.wav', '🛍️ Soft Premium Store Ambience'),
+        ('audio/welcome_chime.wav', '✨ Welcome Store Chime'),
+    )
+
+    # Media
+    title = models.CharField(max_length=200, blank=True, null=True, help_text="Main Banner Heading (optional)")
     image = models.ImageField(
         upload_to='banners/',
         storage=MediaCloudinaryStorage(),
         blank=True,
         null=True,
-        help_text="Sirf Image yahan upload karein (PNG/JPG)"
+        help_text="Desktop / Main Banner Image (PNG/JPG)"
+    )
+    mobile_image = models.ImageField(
+        upload_to='banners/mobile/',
+        storage=MediaCloudinaryStorage(),
+        blank=True,
+        null=True,
+        help_text="Optional: Mobile ke liye alag square/vertical image (na daalein to main image auto-adjust hogi)"
     )
     animated_file = models.FileField(
         upload_to='banners/videos/',
-        help_text="Sirf Video yahan upload karein (MP4)",
+        help_text="Optional: Video Banner (MP4)",
         storage=VideoMediaCloudinaryStorage(),
         blank=True,
         null=True
     )
+
+    # Placement & Auto-Adjust Controls
+    placement = models.CharField(
+        max_length=20,
+        choices=PLACEMENT_CHOICES,
+        default='hero',
+        db_index=True,
+        help_text="Banner website par kis jagah dikhega"
+    )
+    display_order = models.PositiveIntegerField(
+        default=0,
+        help_text="Slide/Display order (0 ya 1 sabse pehle dikhega)"
+    )
+    fit_mode = models.CharField(
+        max_length=20,
+        choices=FIT_MODE_CHOICES,
+        default='smart_contain',
+        help_text="Auto-Fit Smart har size ki image ko bina kate adjust karta hai"
+    )
+    image_position = models.CharField(
+        max_length=20,
+        choices=POSITION_CHOICES,
+        default='center',
+        help_text="Full-bleed mode mein image ka focus area"
+    )
+    banner_height = models.CharField(
+        max_length=20,
+        choices=HEIGHT_CHOICES,
+        default='medium',
+        help_text="Banner ki height select karein"
+    )
+
+    # In-Built Text & Overlay Studio (No Canva Needed)
+    badge_text = models.CharField(
+        max_length=60,
+        blank=True,
+        null=True,
+        help_text="Top highlight badge (e.g., FLAT 20% OFF, DIWALI SPECIAL)"
+    )
+    subtitle = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Heading ke neeche chhota offer text"
+    )
+    button_text = models.CharField(
+        max_length=40,
+        blank=True,
+        null=True,
+        help_text="Action button text (e.g., Shop Now, Grab Deal)"
+    )
+    text_alignment = models.CharField(
+        max_length=10,
+        choices=ALIGN_CHOICES,
+        default='center'
+    )
+    text_color = models.CharField(
+        max_length=20,
+        default='#FFFFFF',
+        help_text="Text color choose karein (default: #FFFFFF)"
+    )
+    overlay_darkness = models.PositiveSmallIntegerField(
+        default=30,
+        validators=[MinValueValidator(0), MaxValueValidator(85)],
+        help_text="Background darkness 0 (clear) se 85 (dark) tak — text readable rakhne ke liye"
+    )
+
+    # Links & Category
     category = models.ForeignKey(
         Category, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='banners',
         help_text="Agar select karein, to banner click karne par is category ke products dikhenge"
     )
+    custom_url = models.CharField(
+        max_length=300,
+        blank=True,
+        null=True,
+        help_text="Optional: Koi bhi custom link (e.g., /product/15/ ya https://wa.me/...). Category se upar priority milegi."
+    )
+
+    # Pre-Installed & Custom Audio
+    preset_audio = models.CharField(
+        max_length=100,
+        choices=PRESET_AUDIO_CHOICES,
+        default='none',
+        help_text="Pre-installed background music choose karein"
+    )
+    custom_audio = models.FileField(
+        upload_to='banners/audio/',
+        storage=VideoMediaCloudinaryStorage(),
+        blank=True,
+        null=True,
+        help_text="Optional: Apna khud ka MP3/WAV audio upload karein (preset audio ko override karega)"
+    )
+    audio_loop = models.BooleanField(default=True, help_text="Audio ko continuously repeat karein")
+
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        ordering = ['display_order', '-id']
+
+    @property
+    def target_url(self):
+        if self.custom_url and self.custom_url.strip():
+            return self.custom_url.strip()
+        if self.category_id:
+            return f"/?category={self.category_id}#full-collection"
+        return "#full-collection"
+
+    @property
+    def has_audio(self):
+        return bool(self.custom_audio) or (bool(self.preset_audio) and self.preset_audio != 'none')
+
+    @property
+    def overlay_opacity_css(self):
+        val = max(0, min(85, int(self.overlay_darkness or 0)))
+        return f"{val / 100:.2f}"
+
+    @property
+    def object_position_class(self):
+        return {
+            'center': 'object-center',
+            'top': 'object-top',
+            'bottom': 'object-bottom',
+            'left': 'object-left',
+            'right': 'object-right',
+        }.get(self.image_position, 'object-center')
+
+    @property
+    def height_classes(self):
+        return {
+            'compact': 'h-[190px] sm:h-[230px] md:h-[28vh] min-h-[180px]',
+            'medium': 'h-[260px] sm:h-[340px] md:h-[44vh] min-h-[250px]',
+            'tall': 'h-[340px] sm:h-[420px] md:h-[56vh] min-h-[320px]',
+        }.get(self.banner_height, 'h-[260px] sm:h-[340px] md:h-[44vh] min-h-[250px]')
+
+    def save(self, *args, **kwargs):
+        if self.image and not getattr(self.image, '_committed', True):
+            self.image = optimize_banner_image(self.image, max_width=1600)
+        if self.mobile_image and not getattr(self.mobile_image, '_committed', True):
+            self.mobile_image = optimize_banner_image(self.mobile_image, max_width=900)
+        super().save(*args, **kwargs)
+
     def __str__(self):
-        if self.title:
-            return self.title
-        return f"Banner #{self.id}"
+        label = self.title or self.badge_text or f"Banner #{self.id}"
+        return f"[{self.get_placement_display().split(' ')[0]}] {label}"
 
 
 class Wishlist(models.Model):
@@ -454,7 +669,7 @@ class Supplier(models.Model):
 
     def __str__(self):
         if self.company_name:
-            return f"{self.supplier.name} - {self.get_transaction_type_display()} - ₹{self.amount}"
+            return f"{self.name} ({self.company_name})"
         return self.name
 
 

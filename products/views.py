@@ -304,7 +304,13 @@ def product_list(request):
     categories = Category.objects.all().order_by('name')
     brands = Brand.objects.all().order_by('name')
     products = Product.objects.select_related('brand', 'category').prefetch_related('variants')
-    banners = Banner.objects.filter(is_active=True).select_related('category').order_by('-id')
+    all_banners = list(
+        Banner.objects.filter(is_active=True).select_related('category').order_by('display_order', '-id')
+    )
+    hero_banners = [b for b in all_banners if b.placement == 'hero']
+    mid_banners = [b for b in all_banners if b.placement == 'mid_page']
+    bottom_banners = [b for b in all_banners if b.placement == 'bottom_promo']
+    banners = hero_banners
 
     search_query = request.GET.get('search', '').strip(' .')
     sort = request.GET.get('sort')
@@ -413,6 +419,9 @@ def product_list(request):
         'categories': categories,
         'brands': brands,
         'banners': banners,
+        'hero_banners': hero_banners,
+        'mid_banners': mid_banners,
+        'bottom_banners': bottom_banners,
         'active_category': active_category,
         'active_brand': active_brand,
         'search_query': search_query,
@@ -559,10 +568,12 @@ def _add_item_to_cart(request, product_id):
     messages.success(request, f"🛒 {item_name} cart mein add hua!")
     return redirect(_safe_redirect_url(request))
 
+
 @csrf_exempt
 @require_POST
 def add_to_cart(request, product_id):
     return _add_item_to_cart(request, product_id)
+
 
 @never_cache
 def cart_detail(request):
@@ -571,6 +582,7 @@ def cart_detail(request):
         'cart_items': cart_data['items'],
         'cart_total': cart_data['subtotal'],
     })
+
 
 @never_cache
 def checkout_page(request):
@@ -713,6 +725,7 @@ def checkout_page(request):
                     applied_coupon=active_coupon,
                     status='Pending',
                     payment_status=payment_status,
+                    payment_mode=(request.POST.get('payment_mode') or 'Cash on Delivery (COD)').strip(),
                     delivery_otp=delivery_otp_code,
                 )
 
@@ -1210,7 +1223,7 @@ def view_wishlist(request):
     return render(
         request,
         'products/wishlist.html',
-        {'wishlist': Wishlist.objects.filter(user=request.user).select_related('product', 'product__brand').prefetch_related('product__variants')}
+        {'wishlist': Wishlist.objects.filter(user=request.user).select_related('product', 'product__brand').prefetch_related('product__variants')},
     )
 
 
@@ -1346,8 +1359,9 @@ def download_invoice(request, order_id):
         return HttpResponse('Error generating PDF', status=500)
     return response
 
-@require_POST
+
 @login_required(login_url='/login/')
+@require_POST
 def cancel_order(request, order_id):
     with transaction.atomic():
         order = get_object_or_404(
@@ -1404,8 +1418,9 @@ def cancel_order(request, order_id):
     messages.success(request, "Order Cancelled, stock restored & balance updated.")
     return redirect('profile')
 
-@require_POST
+
 @login_required(login_url='/login/')
+@require_POST
 def delete_address(request, address_id):
     get_object_or_404(Address, id=address_id, user=request.user).delete()
     messages.success(request, "Address delete ho gaya.")
