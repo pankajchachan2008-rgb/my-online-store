@@ -41,7 +41,8 @@
              audios.forEach(a => {
                  const idx = parseInt(a.dataset.slideIdx);
                  if (this.soundOn && idx === this.activeSlide) {
-                     a.currentTime = a.paused ? a.currentTime : a.currentTime;
+                     a.muted = false;
+                     a.volume = 1.0;
                      a.play().catch(() => {});
                  } else {
                      a.pause();
@@ -51,7 +52,20 @@
              const videos = this.$el.querySelectorAll('video[data-slide-idx]');
              videos.forEach(v => {
                  const idx = parseInt(v.dataset.slideIdx);
-                 v.muted = !(this.soundOn && idx === this.activeSlide);
+                 if (idx === this.activeSlide) {
+                     if (this.soundOn) {
+                         v.muted = false;
+                         v.defaultMuted = false;
+                         v.removeAttribute('muted');
+                         v.volume = 1.0;
+                     } else {
+                         v.muted = true;
+                     }
+                     v.play().catch(() => {});
+                 } else {
+                     v.muted = true;
+                     v.pause();
+                 }
              });
          }
      }"
@@ -66,9 +80,8 @@
 
                 <!-- Media Layer (Video / Smart Auto-Fit Image / Mobile Image) -->
                 {% if banner.animated_file %}
-                    <video autoplay loop muted playsinline data-slide-idx="{{ forloop.counter0 }}"
+                    <video src="{{ banner.animated_file.url }}" autoplay loop muted playsinline preload="auto" data-slide-idx="{{ forloop.counter0 }}"
                            class="w-full h-full {% if banner.fit_mode == 'contain' or banner.fit_mode == 'smart_contain' %}object-contain bg-black{% else %}object-cover{% endif %} {{ banner.object_position_class }} transition duration-700">
-                        <source src="{{ banner.animated_file.url }}" type="video/mp4">
                     </video>
                 {% elif banner.image or banner.mobile_image %}
                     <!-- Blurred Smart Background (Prevents Cropping in Auto-Fit Smart mode) -->
@@ -452,15 +465,34 @@
                  this.soundOn = !this.soundOn;
                  const a = this.$el.querySelector('audio');
                  const v = this.$el.querySelector('video');
-                 if (a) { this.soundOn ? a.play().catch(() => {}) : (a.pause(), a.currentTime = 0); }
-                 if (v) { v.muted = !this.soundOn; }
+                 if (a) {
+                     if (this.soundOn) {
+                         a.muted = false;
+                         a.volume = 1.0;
+                         a.play().catch(() => {});
+                     } else {
+                         a.pause();
+                         a.currentTime = 0;
+                     }
+                 }
+                 if (v) {
+                     if (this.soundOn) {
+                         v.muted = false;
+                         v.defaultMuted = false;
+                         v.removeAttribute('muted');
+                         v.volume = 1.0;
+                         v.play().catch(() => {});
+                     } else {
+                         v.muted = true;
+                     }
+                 }
              }
          }"
          class="relative w-full {{ banner.height_classes }} rounded-3xl overflow-hidden shadow-xl bg-slate-900">
         <a href="{{ banner.target_url }}" class="block w-full h-full relative group overflow-hidden">
             {% if banner.animated_file %}
-                <video autoplay loop muted playsinline class="w-full h-full {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain bg-black{% endif %} {{ banner.object_position_class }}">
-                    <source src="{{ banner.animated_file.url }}" type="video/mp4">
+                <video src="{{ banner.animated_file.url }}" autoplay loop muted playsinline preload="auto"
+                       class="w-full h-full {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain bg-black{% endif %} {{ banner.object_position_class }}">
                 </video>
             {% elif banner.image or banner.mobile_image %}
                 {% if banner.fit_mode == 'smart_contain' %}
@@ -557,15 +589,34 @@
                  this.soundOn = !this.soundOn;
                  const a = this.$el.querySelector('audio');
                  const v = this.$el.querySelector('video');
-                 if (a) { this.soundOn ? a.play().catch(() => {}) : (a.pause(), a.currentTime = 0); }
-                 if (v) { v.muted = !this.soundOn; }
+                 if (a) {
+                     if (this.soundOn) {
+                         a.muted = false;
+                         a.volume = 1.0;
+                         a.play().catch(() => {});
+                     } else {
+                         a.pause();
+                         a.currentTime = 0;
+                     }
+                 }
+                 if (v) {
+                     if (this.soundOn) {
+                         v.muted = false;
+                         v.defaultMuted = false;
+                         v.removeAttribute('muted');
+                         v.volume = 1.0;
+                         v.play().catch(() => {});
+                     } else {
+                         v.muted = true;
+                     }
+                 }
              }
          }"
          class="relative w-full {{ banner.height_classes }} rounded-3xl overflow-hidden shadow-xl bg-slate-900">
         <a href="{{ banner.target_url }}" class="block w-full h-full relative group overflow-hidden">
             {% if banner.animated_file %}
-                <video autoplay loop muted playsinline class="w-full h-full {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain bg-black{% endif %} {{ banner.object_position_class }}">
-                    <source src="{{ banner.animated_file.url }}" type="video/mp4">
+                <video src="{{ banner.animated_file.url }}" autoplay loop muted playsinline preload="auto"
+                       class="w-full h-full {% if banner.fit_mode == 'cover' %}object-cover{% else %}object-contain bg-black{% endif %} {{ banner.object_position_class }}">
                 </video>
             {% elif banner.image or banner.mobile_image %}
                 {% if banner.fit_mode == 'smart_contain' %}
